@@ -2,13 +2,15 @@ KINDLE  ?= root@192.168.15.244
 DIR     := /mnt/us/scribe-pad
 SSH     := $(if $(SSHPASS),sshpass -e )ssh -o LogLevel=ERROR -o ConnectTimeout=5 $(KINDLE)
 BIN     := build/scribe-padd
+HID     := build/scribe-hid
 HOST    := build/scribe-pad
+ARM     := CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags='-s -w'
 
-.PHONY: all daemon host test install deploy start stop restart log clean
+.PHONY: all daemon host test install deploy start stop restart log tablet-on tablet-off tablet-log clean
 
 all: daemon host
 
-daemon: $(BIN)
+daemon: $(BIN) $(HID)
 
 host: $(HOST)
 
@@ -22,12 +24,17 @@ install: $(HOST)
 	install -Dm755 $(HOST) $(HOME)/.local/bin/scribe-pad
 
 $(BIN): $(wildcard cmd/scribe-padd/*.go) go.mod
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags='-s -w' -o $@ ./cmd/scribe-padd
+	$(ARM) -o $@ ./cmd/scribe-padd
+
+$(HID): $(wildcard cmd/scribe-hid/*.go internal/*/*.go) go.mod
+	$(ARM) -o $@ ./cmd/scribe-hid
 
 # Copy via cat (dropbear may lack sftp/scp); write to .new then mv so a running binary isn't clobbered.
-deploy: $(BIN)
+deploy: $(BIN) $(HID)
 	$(SSH) 'mkdir -p $(DIR)'
 	$(SSH) 'cat > $(DIR)/scribe-padd.new && chmod +x $(DIR)/scribe-padd.new && mv $(DIR)/scribe-padd.new $(DIR)/scribe-padd' < $(BIN)
+	$(SSH) 'cat > $(DIR)/scribe-hid.new && chmod +x $(DIR)/scribe-hid.new && mv $(DIR)/scribe-hid.new $(DIR)/scribe-hid' < $(HID)
+	$(SSH) 'cat > $(DIR)/hid-gadget.sh' < kindle/hid-gadget.sh
 	$(SSH) 'cat > /mnt/us/documents/scribe-pad.sh' < kindle/scribe-pad.sh
 
 start:
@@ -40,6 +47,16 @@ restart: stop start
 
 log:
 	$(SSH) 'tail -n 30 $(DIR)/log.txt'
+
+# USB tablet mode. Switching drops the SSH session; the gadget script brings SSH back on the new link.
+tablet-on:
+	$(SSH) 'setsid sh $(DIR)/hid-gadget.sh start </dev/null >/dev/null 2>&1 &'
+
+tablet-off:
+	$(SSH) 'setsid sh $(DIR)/hid-gadget.sh down </dev/null >/dev/null 2>&1 &'
+
+tablet-log:
+	$(SSH) 'tail -n 30 $(DIR)/hid-gadget.log'
 
 clean:
 	rm -rf build

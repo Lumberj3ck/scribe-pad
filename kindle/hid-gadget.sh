@@ -2,9 +2,10 @@
 # Switch the Kindle's USB port between Jobman's plain USB networking (g_ether) and a
 # composite configfs gadget: USB networking (ECM, same MACs/IP) + HID pen tablet.
 #
-#   hid-gadget.sh up       # composite gadget, scribe-hid serving the pen
+#   hid-gadget.sh start    # tablet mode (what the Scribe Pad scriptlet runs); reverts on failure
 #   hid-gadget.sh down     # back to g_ether, exactly as Jobman/usbnet set it up
-#   hid-gadget.sh deadman  # up, then revert unless /tmp/scribe-pad-keep appears within 90 s
+#   hid-gadget.sh deadman  # start, then revert unless /tmp/scribe-pad-keep appears within 90 s
+#   hid-gadget.sh up       # bare setup step, no cleanup on failure
 #
 # Run detached (setsid nohup … &): unloading g_ether drops the SSH-over-USB session.
 G=/sys/kernel/config/usb_gadget/scribepad
@@ -106,9 +107,14 @@ down() {
     start_ssh
 }
 
+start() {
+    [ -d "$G" ] && down
+    if ! up; then log "up failed, reverting"; down; return 1; fi
+}
+
 deadman() {
     rm -f /tmp/scribe-pad-keep
-    if ! up; then log "up failed, reverting"; down; return; fi
+    start || return
     for i in $(seq 90); do
         [ -e /tmp/scribe-pad-keep ] && { log "keep received"; return; }
         sleep 1
@@ -119,7 +125,8 @@ deadman() {
 
 case "$1" in
     up) up ;;
+    start) start ;;
     down) down ;;
     deadman) deadman ;;
-    *) echo "usage: $0 up|down|deadman" >&2; exit 2 ;;
+    *) echo "usage: $0 start|down|deadman|up" >&2; exit 2 ;;
 esac

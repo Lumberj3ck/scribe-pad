@@ -1,13 +1,15 @@
 #!/bin/sh
 # Name: Scribe Pad
 # Author: scribe-pad
-# Tap this book on the Kindle to start / stop the scribe-pad daemon.
+# Tap this book on the Kindle to switch USB tablet mode on / off.
+# On: the PC sees a pen tablet (+ gestures) and USB networking/SSH keep working.
+# Off: back to Jobman's plain USB networking. A reboot also turns it off.
 DIR=/mnt/us/scribe-pad
-if pidof scribe-padd >/dev/null; then
-    kill $(pidof scribe-padd)
-    echo "Scribe Pad stopped"
+msg() { /mnt/us/libkh/bin/fbink -q -m -y -5 "$1" 2>/dev/null || eips 1 1 "$1"; }
+if [ -d /sys/kernel/config/usb_gadget/scribepad ]; then
+    msg "Scribe Pad: USB tablet OFF"
+    setsid sh "$DIR/hid-gadget.sh" down </dev/null >/dev/null 2>&1 &
 else
-    nohup "$DIR/scribe-padd" >"$DIR/log.txt" 2>&1 &
-    echo "Scribe Pad started (port 8234)"
+    msg "Scribe Pad: USB tablet ON"
+    setsid sh "$DIR/hid-gadget.sh" start </dev/null >/dev/null 2>&1 &
 fi
-sleep 2
