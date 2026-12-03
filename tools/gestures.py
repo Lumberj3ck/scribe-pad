@@ -37,6 +37,7 @@ NOTCH = 120                      # hi-res units per wheel notch
 # Tuning (Kindle display pixels / seconds)
 PALM_MAJOR = 400                 # contact size above this = palm (fingertip ~70-120, thumb ~250-310)
 PEN_COOLDOWN = 0.4               # ignore touch this long after the pen leaves proximity
+ROLLBACK_WINDOW = 1.0            # pen arriving this soon after a pan started undoes that pan
 TAP_MAX_TIME = 0.25
 TAP_MAX_MOVE = 30                # px
 PAN_START = 15                   # px one finger must move before panning starts
@@ -130,7 +131,7 @@ class Gestures:
             if not value:
                 self.pen_left = time.monotonic()
             elif self.g:
-                self.end(cancel=True)
+                self.end(cancel=True, rollback=True)    # palm-pan just before the pen arrived
 
     def touch_event(self, etype, code, value):
         if etype == EV_ABS:
@@ -161,7 +162,7 @@ class Gestures:
                    or any(c.get("major", 0) > PALM_MAJOR for c in contacts))
         if blocked:
             if self.g:
-                self.end(cancel=True)
+                self.end(cancel=True, rollback=True)
             self.wait_all_up = True
             return
         if self.wait_all_up:
@@ -184,25 +185,33 @@ class Gestures:
 
         if not self.g:
             self.g = {"n": n, "t0": now, "c0": (cx, cy), "d0": dist,
-                      "last_c": (cx, cy), "last_d": dist, "active": False, "moved": 0.0}
+                      "last_c": (cx, cy), "last_d": dist, "active": False, "moved": 0.0,
+                      "major": 0, "sum_v": 0, "sum_h": 0}
             return
         g = self.g
         drift = math.hypot(cx - g["c0"][0], cy - g["c0"][1])
         spread = abs(dist - g["d0"])
         g["moved"] = max(g["moved"], drift, spread)
+        g["major"] = max([g["major"]] + [c.get("major", 0) for c in contacts])
 
         if n == 1:                                    # one finger: pan
             if not g["active"]:
                 if drift < PAN_START:
                     return
                 g["active"] = True
+                g["t_active"] = now
                 self.log("pan")
             else:
                 dx, dy = self.rotate_delta(cx - g["last_c"][0], cy - g["last_c"][1])
                 self.set_ctrl(False)
                 # content follows the finger: drag down = scroll up (+wheel), right = scroll left (-hwheel)
-                self.emit(self.wheel_v.events(dy * self.pan_speed)
-                          + self.wheel_h.events(-dx * self.pan_speed))
+                evs = self.wheel_v.events(dy * self.pan_speed) + self.wheel_h.events(-dx * self.pan_speed)
+                for _, code, v in evs:
+                    if code == REL_WHEEL_HI_RES:
+                        g["sum_v"] += v
+                    elif code == REL_HWHEEL_HI_RES:
+                        g["sum_h"] += v
+                self.emit(evs)
         else:                                         # two fingers: zoom only
             if not g["active"]:
                 if spread < ZOOM_START:
@@ -214,10 +223,18 @@ class Gestures:
                 self.emit(self.wheel_v.events(math.log(dist / g["last_d"]) * self.zoom_speed))
         g["last_c"], g["last_d"] = (cx, cy), dist
 
-    def end(self, cancel=False):
+    def end(self, cancel=False, rollback=False):
         g, self.g = self.g, None
         self.set_ctrl(False)
         self.wait_all_up = True
+        if g and g["n"] == 1 and g["active"]:
+            recent = time.monotonic() - g["t_active"] < ROLLBACK_WINDOW
+            if rollback and recent and (g["sum_v"] or g["sum_h"]):
+                # scroll back exactly what this pan scrolled: it was a palm, not a finger
+                self.emit(self.wheel_v.events(-g["sum_v"]) + self.wheel_h.events(-g["sum_h"]))
+                self.log(f"pan rolled back (palm before pen), contact size max={g['major']}")
+            else:
+                self.log(f"pan end, contact size max={g['major']}")
         if cancel or not g:
             return
         if (g["n"] == 2 and not g["active"] and time.monotonic() - g["t0"] < TAP_MAX_TIME
