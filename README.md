@@ -4,9 +4,9 @@ Use a jailbroken Kindle Scribe as a pen tablet for the PC (Excalidraw, Krita, �
 
 ```
 Kindle Scribe                                   PC (Linux, KDE Wayland tested)
-scribe-padd (Go, static armv7)   ── TCP ──▶     tools/scribe_tablet.py
+scribe-padd (Go, static armv7)   ── TCP ──▶     scribe-pad (Go, static amd64)
   reads WacomDigitizer + pt_mt                    virtual pen tablet via /dev/uinput
-  optional EVIOCGRAB                              aspect-matched to the screen
+  optional EVIOCGRAB                              + gesture device (wheel, Ctrl, Z)
 ```
 
 ## Status
@@ -31,11 +31,17 @@ scribe-padd (Go, static armv7)   ── TCP ──▶     tools/scribe_tablet.py
 ## Usage
 
 ```sh
-make deploy                                  # build daemon, copy to Kindle (needs SSHPASS or ssh key)
-make start                                   # start daemon on the Kindle
-python3 tools/scribe_tablet.py -v            # PC side (TCP to the daemon)
-python3 tools/scribe_tablet.py --transport ssh   # old SSH/cat path, no daemon needed
+make deploy start                  # build daemon, copy to the Kindle, start it (needs SSHPASS or ssh key)
+make host                          # build the PC bridge -> build/scribe-pad
+make install                       # optional: copy it to ~/.local/bin/scribe-pad
+build/scribe-pad -v                # run (Ctrl-C to stop)
+build/scribe-pad -calibrate        # optional: map the Kindle to a screen zone
+make test                          # unit tests (mapping, gestures)
 ```
+
+On the Kindle, the "Scribe Pad" book starts/stops the daemon.
+The original Python bridge (`tools/scribe_tablet.py`, also has an SSH `cat` transport) and
+`tools/pen_dump.py` stay as prototypes/debug tools.
 
 Map/rotate the tablet in KDE System Settings → Drawing Tablet; the host tool matches
 the tablet's aspect ratio to the screen (`--fit crop|pad`).

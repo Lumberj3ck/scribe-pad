@@ -2,10 +2,24 @@ KINDLE  ?= root@192.168.15.244
 DIR     := /mnt/us/scribe-pad
 SSH     := $(if $(SSHPASS),sshpass -e )ssh -o LogLevel=ERROR -o ConnectTimeout=5 $(KINDLE)
 BIN     := build/scribe-padd
+HOST    := build/scribe-pad
 
-.PHONY: daemon deploy start stop restart log clean
+.PHONY: all daemon host test install deploy start stop restart log clean
+
+all: daemon host
 
 daemon: $(BIN)
+
+host: $(HOST)
+
+$(HOST): $(wildcard cmd/scribe-pad/*.go internal/*/*.go) go.mod
+	CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o $@ ./cmd/scribe-pad
+
+test:
+	go test ./...
+
+install: $(HOST)
+	install -Dm755 $(HOST) $(HOME)/.local/bin/scribe-pad
 
 $(BIN): $(wildcard cmd/scribe-padd/*.go) go.mod
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags='-s -w' -o $@ ./cmd/scribe-padd
