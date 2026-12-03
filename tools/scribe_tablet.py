@@ -369,7 +369,7 @@ def main():
     else:
         w, _, h = args.aspect.partition(":")
         aspect = float(w) / float(h) if h else float(w)
-    if kde_orientation(args.name) not in (None, 2):
+    if kde_orientation(args.name) not in (None, 0, 2):   # Qt Primary / Landscape = unrotated
         print("warning: KDE Drawing Tablet orientation is rotated for this device; set it back to the "
               "default and use --rotate here instead", file=sys.stderr)
 
