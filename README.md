@@ -36,7 +36,10 @@ scribe-padd (Go, static armv7)   ── TCP ──▶     scribe-pad (Go, static
 
 - USB tablet mode — `scribe-hid` + `kindle/hid-gadget.sh`: composite configfs gadget
   (ECM with Jobman's MACs/IP + FunctionFS HID). Pen not grabbed (Amazon ink stays);
-  touch grabbed and keep-awake only while the PC has the tablet active. Notes:
+  touch grabbed and keep-awake only while the pad is on. The pad is on only while the
+  PC has the tablet active AND the pad notebook is open (appmgrd `activeContext`,
+  polled every 0.5 s; NotebookId in `/mnt/us/scribe-pad/pad-notebook`, empty = any
+  notebook). Everywhere else the Kindle works normally and sends nothing. Notes:
   - the UDC (mtu3) doesn't complete control OUT data stages for FunctionFS, so Linux's
     SET_REPORT for the wheel Resolution Multiplier fails; the descriptor pins the
     multiplier at 120 (physical min = max) so hi-res scrolling works anyway;

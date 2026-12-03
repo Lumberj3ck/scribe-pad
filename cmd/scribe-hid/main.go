@@ -18,7 +18,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -41,6 +40,8 @@ func main() {
 	noGestures := flag.Bool("no-gestures", false, "pen only: no finger gestures, touch never grabbed")
 	panSpeed := flag.Float64("pan-speed", 1, "pan speed factor")
 	zoomSpeed := flag.Float64("zoom-speed", 1, "zoom speed factor")
+	notebookFile := flag.String("notebook-file", "/mnt/us/scribe-pad/pad-notebook",
+		"file holding the NotebookId the pad works in (missing/empty: any notebook)")
 	verbose := flag.Bool("v", false, "log pen down/up and gestures")
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
@@ -103,34 +104,28 @@ func main() {
 			}
 		}
 	}()
-	push := func(r []byte) {
+	send := func(r []byte) {
 		select {
 		case q <- r:
 		default: // host not reading; drop
 		}
 	}
 
-	var mu sync.Mutex // guards g
-	var g *gestures.Gestures
+	p := &pad{touch: touch, send: send, notebook: readNotebook(*notebookFile)}
+	if p.notebook == "" {
+		log.Printf("pad works in any notebook (%s missing or empty)", *notebookFile)
+	} else {
+		log.Printf("pad works in notebook %s", p.notebook)
+	}
 	if touch != nil {
-		g = gestures.New(&hid.GestureOutput{Push: push}, m.Delta,
+		p.g = gestures.New(&hid.GestureOutput{Push: p.push}, m.Delta,
 			gestures.PanSpeed**panSpeed, gestures.ZoomSpeed**zoomSpeed)
 		if *verbose {
-			g.Log = func(s string) { log.Print(s) }
+			p.g.Log = func(s string) { log.Print(s) }
 		}
 	}
-	fn.OnActive = func(active bool) {
-		log.Printf("host active: %v", active)
-		if g != nil {
-			mu.Lock()
-			g.Close() // never leave Ctrl held across a disconnect
-			mu.Unlock()
-			if err := grab(touch, active); err != nil {
-				log.Printf("touch grab %v: %v", active, err)
-			}
-		}
-		keepAwake(active)
-	}
+	fn.OnActive = p.setHost
+	go p.watch(500 * time.Millisecond)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -145,20 +140,25 @@ func main() {
 	}
 
 	if *fake {
-		fakeHover(fn, push, *fakeFor)
+		fakeHover(fn, send, *fakeFor)
 	}
 	if touch != nil {
 		go readEvents(touch, "touch", func(typ, code uint16, val int32) {
-			mu.Lock()
-			g.TouchEvent(typ, code, val)
-			mu.Unlock()
+			p.mu.Lock()
+			p.g.TouchEvent(typ, code, val)
+			p.mu.Unlock()
 		})
 	}
-	readPen(pen, m, push, *verbose, func(typ, code uint16, val int32) {
-		if g != nil {
-			mu.Lock()
-			g.PenEvent(typ, code, val)
-			mu.Unlock()
+	penPush := func(r []byte) { // under the lock, so nothing slips out after the pad turns off
+		p.mu.Lock()
+		p.push(r)
+		p.mu.Unlock()
+	}
+	readPen(pen, m, penPush, *verbose, func(typ, code uint16, val int32) {
+		if p.g != nil {
+			p.mu.Lock()
+			p.g.PenEvent(typ, code, val)
+			p.mu.Unlock()
 		}
 	})
 }
