@@ -29,6 +29,8 @@ import subprocess
 import sys
 import time
 
+import gestures
+
 # --- linux/input-event-codes.h ---
 EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
 SYN_REPORT = 0
@@ -286,15 +288,19 @@ class Calibration:
         return (round(x0, 4), round(y0, 4), round(x1 - x0, 4), round(y1 - y0, 4))
 
 
-def run(args, ufd, mapper, calib=None):
+def run(args, ufd, mapper, calib=None, gest=None):
     source = events_tcp(args) if args.transport == "tcp" else events_ssh(args)
     raw = {ABS_X: 0, ABS_Y: 0, ABS_TILT_X: 0, ABS_TILT_Y: 0}
     pos_dirty = tilt_dirty = False
     out = bytearray()
     frames, t0 = 0, time.monotonic()
     for dev, etype, code, value in source:
-        if dev != DEV_PEN:
-            continue                                     # touch: gestures come later
+        if dev == DEV_TOUCH:
+            if gest:
+                gest.touch_event(etype, code, value)
+            continue
+        if gest and etype == EV_KEY:
+            gest.pen_event(etype, code, value)
         if etype == EV_ABS and code in raw:
             raw[code] = value
             if code in (ABS_X, ABS_Y):
@@ -344,8 +350,12 @@ def main():
                     help="tcp: scribe-padd daemon (default); ssh: plain `cat` over SSH, no daemon")
     ap.add_argument("--grab-pen", action="store_true",
                     help="Kindle UI ignores the pen while connected (no ink on the Kindle)")
-    ap.add_argument("--grab-touch", action="store_true",
-                    help="Kindle UI ignores finger touches while connected")
+    ap.add_argument("--no-gestures", action="store_true",
+                    help="disable finger gestures (two-finger pan, pinch zoom, two-finger tap = undo)")
+    ap.add_argument("--no-grab-touch", action="store_true",
+                    help="let the Kindle UI also react to fingers while gestures are on")
+    ap.add_argument("--pan-speed", type=float, default=1.0, help="pan speed multiplier")
+    ap.add_argument("--zoom-speed", type=float, default=1.0, help="zoom speed multiplier")
     ap.add_argument("--name", default="Kindle Scribe Pen")
     ap.add_argument("--region", default="saved",
                     help="screen zone to map to: 'saved' (from --calibrate), 'full', or fx,fy,fw,fh fractions")
@@ -379,15 +389,24 @@ def main():
     else:
         mapper = Mapper(aspect, parse_region(args.region, cfg), rotate, fit, args.flip_x, args.flip_y)
 
+    use_gestures = not args.no_gestures and not args.calibrate and args.transport == "tcp"
+    args.grab_touch = use_gestures and not args.no_grab_touch
     ufd = create_device(args.name, mapper.vmax)
+    gfd = gest = None
+    if use_gestures:
+        gfd = gestures.create_device("Kindle Scribe Gestures")
+        gest = gestures.Gestures(gfd, mapper.tilt, gestures.PAN_SPEED * args.pan_speed,
+                                 gestures.ZOOM_SPEED * args.zoom_speed, args.verbose)
     print(f"virtual tablet '{args.name}' created; streaming from {args.host} (Ctrl-C to stop)", file=sys.stderr)
+    print(f"gestures: {'on (touch grabbed)' if args.grab_touch else 'on' if use_gestures else 'off'}",
+          file=sys.stderr)
     if not args.calibrate:
         print(f"mapping: zone {parse_region(args.region, cfg)}, rotate={rotate}, fit={fit}, "
               f"active Kindle area {mapper.active_mm[0]:.0f}x{mapper.active_mm[1]:.0f} mm "
               f"(screen-aligned), screen aspect {aspect:.3f}", file=sys.stderr)
     try:
         while True:
-            region = run(args, ufd, mapper, Calibration() if args.calibrate else None)
+            region = run(args, ufd, mapper, Calibration() if args.calibrate else None, gest)
             if region:
                 cfg.update(region=list(region), rotate=rotate, fit=fit)
                 save_config(cfg)
@@ -401,6 +420,9 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if gest:
+            gest.close()
+            gestures.destroy_device(gfd)
         fcntl.ioctl(ufd, UI_DEV_DESTROY)
         os.close(ufd)
 

@@ -1,0 +1,211 @@
+"""Two-finger gestures from the Kindle Scribe touchscreen -> wheel / Ctrl+wheel / Ctrl+Z.
+
+The Scribe's "pt_mt" touchscreen is multitouch protocol B with 2 slots, positions
+in display pixels (1860 x 2480, same orientation as the pen), ~80 Hz. It does not
+flag palms (MT_TOOL_TYPE is always 0), so palms are rejected by contact size and by
+ignoring touch while the pen is near the screen.
+
+Output is a virtual mouse+keyboard (uinput), so it works in any app:
+    two-finger drag  -> smooth scroll (pan)
+    pinch            -> Ctrl + scroll (zoom, e.g. Excalidraw / browsers)
+    two-finger tap   -> Ctrl+Z (undo)
+"""
+import fcntl
+import math
+import os
+import struct
+import time
+
+EV_SYN, EV_KEY, EV_REL, EV_ABS = 0x00, 0x01, 0x02, 0x03
+SYN_REPORT = 0
+KEY_LEFTCTRL, KEY_Z = 29, 44
+BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+BTN_TOOL_PEN, BTN_TOOL_RUBBER = 0x140, 0x141
+REL_X, REL_Y, REL_HWHEEL, REL_WHEEL = 0x00, 0x01, 0x06, 0x08
+REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES = 0x0B, 0x0C
+ABS_MT_SLOT, ABS_MT_TOUCH_MAJOR = 0x2F, 0x30
+ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x35, 0x36, 0x39
+BUS_VIRTUAL = 0x06
+
+UI_DEV_CREATE, UI_DEV_DESTROY = 0x5501, 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = 0x40045564, 0x40045565, 0x40045566
+
+HOST_EVENT = struct.Struct("<qqHHi")
+NOTCH = 120                      # hi-res units per wheel notch
+
+# Tuning (Kindle display pixels / seconds)
+PALM_MAJOR = 400                 # contact size above this = palm (fingertip ~70-120, thumb ~250-310)
+PEN_COOLDOWN = 0.4               # ignore touch this long after the pen leaves proximity
+TAP_MAX_TIME = 0.25
+TAP_MAX_MOVE = 30                # px
+PAN_START = 20                   # px of centroid movement before panning starts
+ZOOM_START = 0.08                # |log(distance ratio)| before zooming starts
+PAN_SPEED = 1.6                  # hi-res units per Kindle px (≈ content follows the fingers)
+ZOOM_SPEED = 330                 # hi-res units per unit of log(distance ratio)
+
+
+def create_device(name):
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    for ev in (EV_SYN, EV_KEY, EV_REL):
+        fcntl.ioctl(fd, UI_SET_EVBIT, ev)
+    for k in (KEY_LEFTCTRL, KEY_Z, BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+        fcntl.ioctl(fd, UI_SET_KEYBIT, k)
+    for r in (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES):
+        fcntl.ioctl(fd, UI_SET_RELBIT, r)
+    setup = struct.pack("<HHHH80sI", BUS_VIRTUAL, 0x1949, 0x5C22, 1, name.encode()[:79], 0)
+    fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    return fd
+
+
+def destroy_device(fd):
+    fcntl.ioctl(fd, UI_DEV_DESTROY)
+    os.close(fd)
+
+
+class Wheel:
+    """Accumulates fractional hi-res scroll and emits hi-res + legacy notch events."""
+
+    def __init__(self, hires_code, legacy_code):
+        self.hires_code, self.legacy_code = hires_code, legacy_code
+        self.frac = 0.0       # sub-unit remainder of hi-res
+        self.notch = 0        # hi-res units not yet reported as a legacy notch
+
+    def events(self, amount):
+        self.frac += amount
+        units = int(self.frac)
+        self.frac -= units
+        if not units:
+            return []
+        out = [(EV_REL, self.hires_code, units)]
+        self.notch += units
+        notches = int(self.notch / NOTCH)
+        if notches:
+            self.notch -= notches * NOTCH
+            out.append((EV_REL, self.legacy_code, notches))
+        return out
+
+
+class Gestures:
+    def __init__(self, fd, rotate_delta, pan_speed=PAN_SPEED, zoom_speed=ZOOM_SPEED, verbose=False):
+        self.fd = fd
+        self.rotate_delta = rotate_delta      # (dx, dy) Kindle -> screen-aligned
+        self.pan_speed, self.zoom_speed, self.verbose = pan_speed, zoom_speed, verbose
+        self.slots = {}                       # slot -> {"x","y","major"}
+        self.slot = 0
+        self.pen_near = False
+        self.pen_left = 0.0
+        self.wheel_v = Wheel(REL_WHEEL_HI_RES, REL_WHEEL)
+        self.wheel_h = Wheel(REL_HWHEEL_HI_RES, REL_HWHEEL)
+        self.g = None                         # active two-finger gesture
+        self.wait_all_up = False              # after a gesture, ignore until all fingers lift
+        self.ctrl = False
+
+    # ---- output
+    def emit(self, events):
+        if not events:
+            return
+        buf = b"".join(HOST_EVENT.pack(0, 0, t, c, v) for t, c, v in events)
+        os.write(self.fd, buf + HOST_EVENT.pack(0, 0, EV_SYN, SYN_REPORT, 0))
+
+    def set_ctrl(self, down):
+        if down != self.ctrl:
+            self.ctrl = down
+            self.emit([(EV_KEY, KEY_LEFTCTRL, int(down))])
+
+    def undo(self):
+        self.emit([(EV_KEY, KEY_LEFTCTRL, 1), (EV_KEY, KEY_Z, 1)])
+        self.emit([(EV_KEY, KEY_Z, 0), (EV_KEY, KEY_LEFTCTRL, 0)])
+        self.log("two-finger tap -> undo")
+
+    def log(self, msg):
+        if self.verbose:
+            print(f"gesture: {msg}", flush=True)
+
+    # ---- input
+    def pen_event(self, etype, code, value):
+        if etype == EV_KEY and code in (BTN_TOOL_PEN, BTN_TOOL_RUBBER):
+            self.pen_near = bool(value)
+            if not value:
+                self.pen_left = time.monotonic()
+            elif self.g:
+                self.end(cancel=True)
+
+    def touch_event(self, etype, code, value):
+        if etype == EV_ABS:
+            if code == ABS_MT_SLOT:
+                self.slot = value
+            elif code == ABS_MT_TRACKING_ID:
+                if value < 0:
+                    self.slots.pop(self.slot, None)
+                else:
+                    self.slots[self.slot] = {}
+            elif code in (ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TOUCH_MAJOR):
+                key = {ABS_MT_POSITION_X: "x", ABS_MT_POSITION_Y: "y", ABS_MT_TOUCH_MAJOR: "major"}[code]
+                self.slots.setdefault(self.slot, {})[key] = value
+        elif etype == EV_SYN and code == SYN_REPORT:
+            self.frame()
+
+    # ---- recognition
+    def frame(self):
+        now = time.monotonic()
+        contacts = [c for c in self.slots.values() if "x" in c and "y" in c]
+        if not contacts:
+            self.wait_all_up = False
+        blocked = (self.pen_near or now - self.pen_left < PEN_COOLDOWN
+                   or any(c.get("major", 0) > PALM_MAJOR for c in contacts))
+        if blocked:
+            if self.g:
+                self.end(cancel=True)
+            if contacts:
+                self.wait_all_up = True
+            return
+        if len(contacts) != 2:
+            if self.g:
+                self.end()
+            return
+        if self.wait_all_up:
+            return
+
+        (a, b) = contacts
+        cx, cy = (a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2
+        dist = max(math.hypot(a["x"] - b["x"], a["y"] - b["y"]), 1.0)
+        if not self.g:
+            self.g = {"t0": now, "c0": (cx, cy), "d0": dist, "last_c": (cx, cy), "last_d": dist,
+                      "mode": None, "moved": 0.0}
+            return
+        g = self.g
+        g["moved"] = max(g["moved"], math.hypot(cx - g["c0"][0], cy - g["c0"][1]))
+        if g["mode"] is None:
+            if abs(math.log(dist / g["d0"])) > ZOOM_START:
+                g["mode"] = "zoom"
+                self.set_ctrl(True)
+                self.log("zoom")
+            elif g["moved"] > PAN_START:
+                g["mode"] = "pan"
+                self.log("pan")
+            else:
+                return
+            g["last_c"], g["last_d"] = (cx, cy), dist   # start from here, no jump
+            return
+        if g["mode"] == "pan":
+            dx, dy = self.rotate_delta(cx - g["last_c"][0], cy - g["last_c"][1])
+            # content follows the fingers: drag down = scroll up (+wheel), drag right = scroll left (-hwheel)
+            self.emit(self.wheel_v.events(dy * self.pan_speed) + self.wheel_h.events(-dx * self.pan_speed))
+        else:
+            self.emit(self.wheel_v.events(math.log(dist / g["last_d"]) * self.zoom_speed))
+        g["last_c"], g["last_d"] = (cx, cy), dist
+
+    def end(self, cancel=False):
+        g, self.g = self.g, None
+        self.set_ctrl(False)
+        self.wait_all_up = True
+        if cancel or not g:
+            return
+        if (g["mode"] is None and time.monotonic() - g["t0"] < TAP_MAX_TIME
+                and g["moved"] < TAP_MAX_MOVE):
+            self.undo()
+
+    def close(self):
+        self.set_ctrl(False)
