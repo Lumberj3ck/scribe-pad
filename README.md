@@ -15,13 +15,17 @@ scribe-padd (Go, static armv7)   ── TCP ──▶     tools/scribe_tablet.py
   pressure 0..4095, tilt in 0.01°, ~360 Hz. Touch: "pt_mt" (multitouch type B).
 - Phase 1 — `tools/scribe_tablet.py` streams the pen over SSH into a uinput tablet. Works.
 - Phase 2 — `scribe-padd` daemon on the Kindle: TCP transport, optional grab, keep-awake.
+- Gestures (`tools/gestures.py`): one-finger drag = pan, two-finger pinch = zoom (Ctrl+wheel),
+  two-finger tap = undo (Ctrl+Z). Palm rejection by pen proximity, contact size
+  (fingertip ~110, thumb ~240, palm 285–430) and rollback of palm pans. Touch is grabbed
+  on the Kindle while connected.
 
 ## Device facts (Kindle Scribe 1st gen, fw 5.20.2.0.1)
 
 | path | name | what |
 |---|---|---|
 | `/dev/input/event2` | WacomDigitizer | raw pen (not grabbed by Amazon's WetInkHandler) |
-| `/dev/input/event3` | pt_mt | touchscreen, ABS_MT_* with slots |
+| `/dev/input/event3` | pt_mt | touchscreen, MT protocol B, **2 slots**, 1860×2480 px, ~80 Hz, no palm flag |
 | `/dev/input/event5` | stylus-custom | WetInkHandler's re-emitted pen (sparse) |
 
 ## Usage
