@@ -35,7 +35,12 @@ HOST_EVENT = struct.Struct("<qqHHi")
 NOTCH = 120                      # hi-res units per wheel notch
 
 # Tuning (Kindle display pixels / seconds)
-PALM_MAJOR = 400                 # contact size above this = palm (fingertip ~70-120, thumb ~250-310)
+# Contact sizes measured on a Scribe: fingertip 107-119, thumb ~240, palm 285-430
+# (palm edges sometimes 60-130, but palms lift again within ~0.05 s).
+PALM_MAJOR = 300                 # any contact bigger than this blocks all gestures
+PAN_MAX_MAJOR = 180              # a pan only starts / continues with a fingertip-sized contact
+TAP_MAX_MAJOR = 180              # two-finger tap: both contacts fingertip-sized
+TAP_MIN_TIME = 0.05              # palms produce 0.01-0.02 s "taps"; real finger taps last longer
 PEN_COOLDOWN = 0.4               # ignore touch this long after the pen leaves proximity
 ROLLBACK_WINDOW = 1.0            # pen arriving this soon after a pan started undoes that pan
 TAP_MAX_TIME = 0.25
@@ -207,6 +212,10 @@ class Gestures:
         g["major"] = max([g["major"]] + [c.get("major", 0) for c in contacts])
 
         if n == 1:                                    # one finger: pan
+            if g["major"] > PAN_MAX_MAJOR:            # too big for a fingertip: thumb or palm edge
+                if g["active"]:
+                    self.end(cancel=True, rollback=True)
+                return                                # never pans, but a 2nd finger may still pinch
             if not g["active"]:
                 if drift < PAN_START:
                     return
@@ -253,8 +262,9 @@ class Gestures:
                 self.log(f"pan end, contact size max={g['major']}")
         if cancel or not g:
             return
-        if (g["n"] == 2 and not g["active"] and time.monotonic() - g["t0"] < TAP_MAX_TIME
-                and g["moved"] < TAP_MAX_MOVE):
+        held = time.monotonic() - g["t0"]
+        if (g["n"] == 2 and not g["active"] and TAP_MIN_TIME <= held < TAP_MAX_TIME
+                and g["moved"] < TAP_MAX_MOVE and g["major"] <= TAP_MAX_MAJOR):
             self.undo()
 
     def close(self):
