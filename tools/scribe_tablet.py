@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Phase 1 MVP: use the Kindle Scribe as a Linux pen tablet.
+"""Use the Kindle Scribe as a Linux pen tablet.
 
-Streams raw evdev events from the Kindle's WacomDigitizer over SSH and replays
-them into a virtual tablet created with /dev/uinput. libinput / KWin see a real
-pen tablet, so browsers (Excalidraw) get pointerType "pen" with pressure + tilt.
+Receives pen events from the scribe-padd daemon on the Kindle (TCP, default) or
+from `cat /dev/input/eventN` over SSH, and replays them into a virtual tablet
+created with /dev/uinput. libinput / KWin see a real pen tablet, so browsers
+(Excalidraw) get pointerType "pen" with pressure + tilt.
 Map it to a screen / set orientation in System Settings -> Drawing Tablet.
 
-    SSHPASS=kindle python3 tools/scribe_tablet.py            # uses sshpass if SSHPASS set
-    python3 tools/scribe_tablet.py --host 192.168.15.244 --flip-x
+    python3 tools/scribe_tablet.py -v                        # daemon must be running (make start)
+    python3 tools/scribe_tablet.py --grab-pen                # Kindle UI ignores the pen
+    SSHPASS=kindle python3 tools/scribe_tablet.py --transport ssh
 
 Stdlib only. Host must be 64-bit Linux with rw access to /dev/uinput.
 """
 import argparse
 import fcntl
+import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -39,6 +43,8 @@ UI_SET_ABSBIT = 0x40045567
 
 KINDLE_EVENT = struct.Struct("<IIHHi")   # 32-bit Kindle userspace: 16 bytes
 HOST_EVENT = struct.Struct("<qqHHi")     # 64-bit host: 24 bytes
+TCP_RECORD = struct.Struct("<BxHHxxi")   # scribe-padd record: dev, type, code, value (12 bytes)
+DEV_PEN, DEV_TOUCH = 0, 1
 
 # Scribe digitizer: ~0.01 mm per unit (15624 x 20832 over a 157 x 210 mm panel),
 # pressure 0..4095, tilt in 0.01 deg.
@@ -145,49 +151,93 @@ def ssh_command(args):
     return cmd
 
 
-def run(args, ufd):
+def read_exact(stream, n):
+    buf = stream.read(n)
+    while buf and len(buf) < n:                          # short read: finish the record
+        more = stream.read(n - len(buf))
+        if not more:
+            return b""
+        buf += more
+    return buf
+
+
+def events_ssh(args):
+    """Yield (dev, type, code, value) from `cat /dev/input/eventN` over SSH (pen only)."""
     proc = subprocess.Popen(ssh_command(args), stdout=subprocess.PIPE, bufsize=0)
-    stream = proc.stdout
-    out = bytearray()
-    frames, t0 = 0, time.monotonic()
     try:
-        while True:
-            buf = stream.read(KINDLE_EVENT.size)
-            if not buf:
-                break
-            while len(buf) < KINDLE_EVENT.size:          # short read: finish the struct
-                more = stream.read(KINDLE_EVENT.size - len(buf))
-                if not more:
-                    return
-                buf += more
+        while buf := read_exact(proc.stdout, KINDLE_EVENT.size):
             _, _, etype, code, value = KINDLE_EVENT.unpack(buf)
-            if etype == EV_ABS:
-                if code == ABS_X:
-                    if args.flip_x:
-                        value = X_MAX - value
-                    value = min(max(value + args.x_shift, 0), args.x_max)
-                elif code == ABS_Y:
-                    if args.flip_y:
-                        value = Y_MAX - value
-                    value = min(max(value + args.y_shift, 0), args.y_max)
-            elif etype not in (EV_KEY, EV_SYN):
-                continue
-            out += HOST_EVENT.pack(0, 0, etype, code, value)  # kernel stamps the time
-            if etype == EV_SYN and code == SYN_REPORT:
-                os.write(ufd, out)
-                out.clear()
-                frames += 1
-                if args.verbose and frames % 360 == 0:
-                    dt = time.monotonic() - t0
-                    print(f"{frames} frames, {frames / dt:.0f} Hz", file=sys.stderr)
+            yield DEV_PEN, etype, code, value
     finally:
         proc.terminate()
+
+
+def events_tcp(args):
+    """Yield (dev, type, code, value) from the scribe-padd daemon."""
+    try:
+        sock = socket.create_connection((args.host, args.port), timeout=5)
+    except OSError as e:
+        print(f"cannot reach scribe-padd at {args.host}:{args.port}: {e} "
+              f"(is it running? `make start`)", file=sys.stderr)
+        return
+    sock.settimeout(None)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    stream = sock.makefile("rb")
+    try:
+        hello = json.loads(stream.readline())
+        for d in hello["devices"]:
+            print(f"kindle {d['role']}: {d['name']} {d['path']}", file=sys.stderr)
+            if d["role"] == "pen":
+                got = (d["abs"]["0x00"][1], d["abs"]["0x01"][1], d["abs"]["0x18"][1])
+                if got != (X_MAX, Y_MAX, P_MAX):
+                    print(f"warning: pen ranges {got} differ from expected {(X_MAX, Y_MAX, P_MAX)}",
+                          file=sys.stderr)
+        sock.sendall(f"grab pen {int(args.grab_pen)}\ngrab touch {int(args.grab_touch)}\n".encode())
+        while buf := read_exact(stream, TCP_RECORD.size):
+            yield TCP_RECORD.unpack(buf)
+    finally:
+        sock.close()
+
+
+def run(args, ufd):
+    source = events_tcp(args) if args.transport == "tcp" else events_ssh(args)
+    out = bytearray()
+    frames, t0 = 0, time.monotonic()
+    for dev, etype, code, value in source:
+        if dev != DEV_PEN:
+            continue                                     # touch: gestures come later
+        if etype == EV_ABS:
+            if code == ABS_X:
+                if args.flip_x:
+                    value = X_MAX - value
+                value = min(max(value + args.x_shift, 0), args.x_max)
+            elif code == ABS_Y:
+                if args.flip_y:
+                    value = Y_MAX - value
+                value = min(max(value + args.y_shift, 0), args.y_max)
+        elif etype not in (EV_KEY, EV_SYN):
+            continue
+        out += HOST_EVENT.pack(0, 0, etype, code, value)  # kernel stamps the time
+        if etype == EV_SYN and code == SYN_REPORT:
+            os.write(ufd, out)
+            out.clear()
+            frames += 1
+            if args.verbose and frames % 360 == 0:
+                dt = time.monotonic() - t0
+                print(f"{frames} frames, {frames / dt:.0f} Hz", file=sys.stderr)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="192.168.15.244")
-    ap.add_argument("--user", default="root")
+    ap.add_argument("--port", type=int, default=8234)
+    ap.add_argument("--user", default="root", help="ssh user (--transport ssh)")
+    ap.add_argument("--transport", choices=("tcp", "ssh"), default="tcp",
+                    help="tcp: scribe-padd daemon (default); ssh: plain `cat` over SSH, no daemon")
+    ap.add_argument("--grab-pen", action="store_true",
+                    help="Kindle UI ignores the pen while connected (no ink on the Kindle)")
+    ap.add_argument("--grab-touch", action="store_true",
+                    help="Kindle UI ignores finger touches while connected")
     ap.add_argument("--name", default="Kindle Scribe Pen")
     ap.add_argument("--flip-x", action="store_true", help="mirror horizontally")
     ap.add_argument("--flip-y", action="store_true", help="mirror vertically")
