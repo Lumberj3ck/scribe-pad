@@ -6,8 +6,8 @@ flag palms (MT_TOOL_TYPE is always 0), so palms are rejected by contact size and
 ignoring touch while the pen is near the screen.
 
 Output is a virtual mouse+keyboard (uinput), so it works in any app:
-    two-finger drag  -> smooth scroll (pan)
-    pinch            -> Ctrl + scroll (zoom, e.g. Excalidraw / browsers)
+    one-finger drag  -> smooth scroll (pan)
+    pinch            -> Ctrl + scroll (zoom only, never pans)
     two-finger tap   -> Ctrl+Z (undo)
 """
 import fcntl
@@ -39,9 +39,8 @@ PALM_MAJOR = 400                 # contact size above this = palm (fingertip ~70
 PEN_COOLDOWN = 0.4               # ignore touch this long after the pen leaves proximity
 TAP_MAX_TIME = 0.25
 TAP_MAX_MOVE = 30                # px
-DECIDE_MOVE = 20                 # px of spread or midpoint drift before pan/zoom is decided
-ZOOM_BIAS = 0.7                  # zoom if spread > drift * ZOOM_BIAS
-PAN_TO_ZOOM = 0.22               # |log(distance ratio)| during a pan that switches it to zoom (~25%)
+PAN_START = 15                   # px one finger must move before panning starts
+ZOOM_START = 25                  # px the two fingers must spread/close before zooming starts
 PAN_SPEED = 1.6                  # hi-res units per Kindle px (≈ content follows the fingers)
 ZOOM_SPEED = 330                 # hi-res units per unit of log(distance ratio)
 
@@ -152,57 +151,67 @@ class Gestures:
     def frame(self):
         now = time.monotonic()
         contacts = [c for c in self.slots.values() if "x" in c and "y" in c]
-        if not contacts:
+        n = len(contacts)
+        if n == 0:
+            if self.g:
+                self.end()
             self.wait_all_up = False
+            return
         blocked = (self.pen_near or now - self.pen_left < PEN_COOLDOWN
                    or any(c.get("major", 0) > PALM_MAJOR for c in contacts))
         if blocked:
             if self.g:
                 self.end(cancel=True)
-            if contacts:
-                self.wait_all_up = True
-            return
-        if len(contacts) != 2:
-            if self.g:
-                self.end()
+            self.wait_all_up = True
             return
         if self.wait_all_up:
             return
+        if self.g and self.g["n"] != n:
+            if self.g["n"] == 1 and n == 2 and not self.g["active"]:
+                self.end(cancel=True)        # 2nd finger landed before any pan: pinch / tap
+                self.wait_all_up = False
+            else:
+                self.end()                   # finger lifted (or 3rd landed): stop until all up
+                return
 
-        (a, b) = contacts
-        cx, cy = (a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2
-        dist = max(math.hypot(a["x"] - b["x"], a["y"] - b["y"]), 1.0)
+        if n == 1:
+            (a,) = contacts
+            cx, cy, dist = a["x"], a["y"], 0.0
+        else:
+            a, b = contacts[:2]
+            cx, cy = (a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2
+            dist = max(math.hypot(a["x"] - b["x"], a["y"] - b["y"]), 1.0)
+
         if not self.g:
-            self.g = {"t0": now, "c0": (cx, cy), "d0": dist, "last_c": (cx, cy), "last_d": dist,
-                      "mode": None, "moved": 0.0}
+            self.g = {"n": n, "t0": now, "c0": (cx, cy), "d0": dist,
+                      "last_c": (cx, cy), "last_d": dist, "active": False, "moved": 0.0}
             return
         g = self.g
-        g["moved"] = max(g["moved"], math.hypot(cx - g["c0"][0], cy - g["c0"][1]))
-        spread = abs(dist - g["d0"])                     # px the fingers moved apart/together
-        drift = math.hypot(cx - g["c0"][0], cy - g["c0"][1])  # px the midpoint moved
-        if g["mode"] is None:
-            if max(spread, drift) < DECIDE_MOVE:
-                return
-            # whichever motion dominates wins; a pinch rarely keeps its midpoint still
-            g["mode"] = "zoom" if spread > drift * ZOOM_BIAS else "pan"
-            if g["mode"] == "zoom":
+        drift = math.hypot(cx - g["c0"][0], cy - g["c0"][1])
+        spread = abs(dist - g["d0"])
+        g["moved"] = max(g["moved"], drift, spread)
+
+        if n == 1:                                    # one finger: pan
+            if not g["active"]:
+                if drift < PAN_START:
+                    return
+                g["active"] = True
+                self.log("pan")
+            else:
+                dx, dy = self.rotate_delta(cx - g["last_c"][0], cy - g["last_c"][1])
+                self.set_ctrl(False)
+                # content follows the finger: drag down = scroll up (+wheel), right = scroll left (-hwheel)
+                self.emit(self.wheel_v.events(dy * self.pan_speed)
+                          + self.wheel_h.events(-dx * self.pan_speed))
+        else:                                         # two fingers: zoom only
+            if not g["active"]:
+                if spread < ZOOM_START:
+                    return
+                g["active"] = True
                 self.set_ctrl(True)
-            g["pan_d0"] = dist
-            self.log(g["mode"])
-            g["last_c"], g["last_d"] = (cx, cy), dist   # start from here, no jump
-            return
-        if g["mode"] == "pan" and abs(math.log(dist / g["pan_d0"])) > PAN_TO_ZOOM:
-            g["mode"] = "zoom"                           # clearly pinching after all
-            self.set_ctrl(True)
-            self.log("pan -> zoom")
-            g["last_c"], g["last_d"] = (cx, cy), dist
-            return
-        if g["mode"] == "pan":
-            dx, dy = self.rotate_delta(cx - g["last_c"][0], cy - g["last_c"][1])
-            # content follows the fingers: drag down = scroll up (+wheel), drag right = scroll left (-hwheel)
-            self.emit(self.wheel_v.events(dy * self.pan_speed) + self.wheel_h.events(-dx * self.pan_speed))
-        else:
-            self.emit(self.wheel_v.events(math.log(dist / g["last_d"]) * self.zoom_speed))
+                self.log("zoom")
+            else:
+                self.emit(self.wheel_v.events(math.log(dist / g["last_d"]) * self.zoom_speed))
         g["last_c"], g["last_d"] = (cx, cy), dist
 
     def end(self, cancel=False):
@@ -211,7 +220,7 @@ class Gestures:
         self.wait_all_up = True
         if cancel or not g:
             return
-        if (g["mode"] is None and time.monotonic() - g["t0"] < TAP_MAX_TIME
+        if (g["n"] == 2 and not g["active"] and time.monotonic() - g["t0"] < TAP_MAX_TIME
                 and g["moved"] < TAP_MAX_MOVE):
             self.undo()
 
