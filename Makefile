@@ -1,5 +1,6 @@
 KINDLE  ?= root@192.168.15.244
 DIR     := /mnt/us/scribe-pad
+RUN     := /var/local/scribe-pad# tablet mode: off the FUSE userstore (see kindle/hid-gadget.sh)
 SSH     := $(if $(SSHPASS),sshpass -e )ssh -o LogLevel=ERROR -o ConnectTimeout=5 $(KINDLE)
 BIN     := build/scribe-padd
 HID     := build/scribe-hid
@@ -33,8 +34,9 @@ $(HID): $(wildcard cmd/scribe-hid/*.go internal/*/*.go) go.mod
 deploy: $(BIN) $(HID)
 	$(SSH) 'mkdir -p $(DIR)'
 	$(SSH) 'cat > $(DIR)/scribe-padd.new && chmod +x $(DIR)/scribe-padd.new && mv $(DIR)/scribe-padd.new $(DIR)/scribe-padd' < $(BIN)
-	$(SSH) 'cat > $(DIR)/scribe-hid.new && chmod +x $(DIR)/scribe-hid.new && mv $(DIR)/scribe-hid.new $(DIR)/scribe-hid' < $(HID)
-	$(SSH) 'cat > $(DIR)/hid-gadget.sh' < kindle/hid-gadget.sh
+	$(SSH) 'mkdir -p $(RUN)'
+	$(SSH) 'cat > $(RUN)/scribe-hid.new && chmod +x $(RUN)/scribe-hid.new && mv $(RUN)/scribe-hid.new $(RUN)/scribe-hid' < $(HID)
+	$(SSH) 'cat > $(RUN)/hid-gadget.sh.new && mv $(RUN)/hid-gadget.sh.new $(RUN)/hid-gadget.sh' < kindle/hid-gadget.sh
 	$(SSH) 'cat > /mnt/us/documents/scribe-pad.sh' < kindle/scribe-pad.sh
 
 start:
@@ -50,13 +52,13 @@ log:
 
 # USB tablet mode. Switching drops the SSH session; the gadget script brings SSH back on the new link.
 tablet-on:
-	$(SSH) 'setsid sh $(DIR)/hid-gadget.sh start </dev/null >/dev/null 2>&1 &'
+	$(SSH) 'setsid sh $(RUN)/hid-gadget.sh start </dev/null >/dev/null 2>&1 &'
 
 tablet-off:
-	$(SSH) 'setsid sh $(DIR)/hid-gadget.sh down </dev/null >/dev/null 2>&1 &'
+	$(SSH) 'setsid sh $(RUN)/hid-gadget.sh down </dev/null >/dev/null 2>&1 &'
 
 tablet-log:
-	$(SSH) 'tail -n 30 $(DIR)/hid-gadget.log'
+	$(SSH) 'tail -n 30 $(RUN)/hid-gadget.log'
 
 clean:
 	rm -rf build

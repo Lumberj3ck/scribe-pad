@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -154,9 +153,15 @@ func functionfsStrings(name string) []byte {
 }
 
 // Function is a running HID FunctionFS function.
+//
+// The endpoints are raw fds, never os.File: Go would register them with its
+// epoll, and on this kernel (4.9) a blocking ep0 read holds the FunctionFS mutex
+// that ep0's poll() waits for while holding epoll's lock. Any later epoll_ctl
+// (opening a pipe for exec, a new fd) then hangs the whole process. Raw blocking
+// syscalls just park their own thread. Control transfers also need real 0-byte
+// reads/writes, which os.File skips.
 type Function struct {
-	ep0, ep1 *os.File
-	fd0      int // raw ep0 fd: control transfers need real 0-byte reads/writes
+	fd0, fd1 int
 	zero     [1]byte
 	report   []byte
 	mu       sync.Mutex
@@ -180,24 +185,24 @@ func (f *Function) logf(format string, a ...any) {
 // Open writes descriptors to <dir>/ep0, opens ep1 and starts serving ep0 events.
 // After Open returns, the gadget can be bound to the UDC.
 func Open(dir, name string, reportDesc []byte) (*Function, error) {
-	ep0, err := os.OpenFile(filepath.Join(dir, "ep0"), os.O_RDWR, 0)
+	fd0, err := syscall.Open(filepath.Join(dir, "ep0"), syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open ep0: %w", err)
 	}
-	if _, err := ep0.Write(functionfsDescriptors(len(reportDesc))); err != nil {
-		ep0.Close()
+	if _, err := syscall.Write(fd0, functionfsDescriptors(len(reportDesc))); err != nil {
+		syscall.Close(fd0)
 		return nil, fmt.Errorf("writing descriptors: %w", err)
 	}
-	if _, err := ep0.Write(functionfsStrings(name)); err != nil {
-		ep0.Close()
+	if _, err := syscall.Write(fd0, functionfsStrings(name)); err != nil {
+		syscall.Close(fd0)
 		return nil, fmt.Errorf("writing strings: %w", err)
 	}
-	ep1, err := os.OpenFile(filepath.Join(dir, "ep1"), os.O_WRONLY, 0)
+	fd1, err := syscall.Open(filepath.Join(dir, "ep1"), syscall.O_WRONLY|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		ep0.Close()
-		return nil, err
+		syscall.Close(fd0)
+		return nil, fmt.Errorf("open ep1: %w", err)
 	}
-	f := &Function{ep0: ep0, ep1: ep1, fd0: int(ep0.Fd()), report: reportDesc, feature: map[uint16][]byte{}}
+	f := &Function{fd0: fd0, fd1: fd1, report: reportDesc, feature: map[uint16][]byte{}}
 	go f.serveEP0()
 	return f, nil
 }
@@ -239,16 +244,11 @@ func (f *Function) Send(report []byte) error {
 	if !f.Enabled() {
 		return nil
 	}
-	_, err := f.ep1.Write(report)
-	if err != nil && (err == syscall.ESHUTDOWN || isErrno(err, syscall.ESHUTDOWN)) {
+	_, err := syscall.Write(f.fd1, report)
+	if err == syscall.ESHUTDOWN || err == syscall.EINTR {
 		return nil // host went away mid-write
 	}
 	return err
-}
-
-func isErrno(err error, e syscall.Errno) bool {
-	pe, ok := err.(*os.PathError)
-	return ok && pe.Err == e
 }
 
 func (f *Function) serveEP0() {

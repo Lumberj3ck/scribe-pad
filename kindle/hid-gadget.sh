@@ -1,21 +1,31 @@
 #!/bin/sh
-# Switch the Kindle's USB port between Jobman's plain USB networking (g_ether) and a
-# composite configfs gadget: USB networking (ECM, same MACs/IP) + HID pen tablet.
+# Switch the Kindle's USB port to a configfs HID pen tablet and back to whatever
+# had it before: Amazon's file transfer (MTP) or Jobman's USB networking (g_ether).
+# With Jobman's USB networking on, tablet mode keeps it (ECM, same MACs/IP, SSH).
 #
 #   hid-gadget.sh start    # tablet mode (what the Scribe Pad scriptlet runs); reverts on failure
-#   hid-gadget.sh down     # back to g_ether, exactly as Jobman/usbnet set it up
+#   hid-gadget.sh down     # give the port back (file transfer or USB networking)
 #   hid-gadget.sh deadman  # start, then revert unless /tmp/scribe-pad-keep appears within 90 s
 #   hid-gadget.sh up       # bare setup step, no cleanup on failure
 #
-# Run detached (setsid nohup … &): unloading g_ether drops the SSH-over-USB session.
+# volumd (Amazon's USB manager) only leaves the port alone while its useUsbForNetwork
+# is 1 (Jobman sets it for USB networking), so tablet mode sets it too and restores it.
+#
+# Run detached (setsid nohup … &): switching drops any SSH-over-USB session.
+#
+# Everything lives in /var/local/scribe-pad (ext3), not on /mnt/us: that is a FUSE
+# filesystem volumd locks around USB changes, and a write or page fault blocked on
+# it wedged scribe-hid right after a switch.
 G=/sys/kernel/config/usb_gadget/scribepad
 FFS=/dev/usb-ffs/hid
-DIR=/mnt/us/scribe-pad
+DIR=/var/local/scribe-pad
 LOG=$DIR/hid-gadget.log
 KINDLE_IP=192.168.15.244
 DEV_MAC=ee:19:00:00:00:00
 HOST_MAC=ee:49:00:00:00:00
 HID_ARGS=${HID_ARGS:-}
+MTP_G=/sys/kernel/config/usb_gadget/mtpgadget
+PREV_FILE=/tmp/scribe-pad-prev # usbnet | mtp: who had the port before tablet mode
 
 log() { echo "$(date +%T) $*" >> "$LOG"; }
 
@@ -38,10 +48,52 @@ wait_configured() {
     return 1
 }
 
+volumd_net() { lipc-get-prop com.lab126.volumd useUsbForNetwork 2>/dev/null; }
+
+# Record who has the port and make volumd/MTP let go of it.
+take_port() {
+    if lsmod | grep -q '^g_ether ' || [ "$(volumd_net)" = 1 ]; then
+        PREV=usbnet
+    else
+        PREV=mtp
+        lipc-set-prop com.lab126.volumd useUsbForNetwork 1 2>>"$LOG"
+        for i in $(seq 20); do [ -z "$(cat $MTP_G/UDC 2>/dev/null)" ] && break; usleep 200000; done
+        if [ -n "$(cat $MTP_G/UDC 2>/dev/null)" ]; then
+            log "take: MTP still bound, unbinding it"
+            echo "" > $MTP_G/UDC
+        fi
+    fi
+    echo $PREV > $PREV_FILE
+    log "take: port was $PREV (volumd useUsbForNetwork now $(volumd_net))"
+    rmmod g_ether 2>/dev/null
+    return 0
+}
+
+# Hand the port back to whoever had it.
+give_back() {
+    PREV=$(cat $PREV_FILE 2>/dev/null || echo usbnet)
+    log "give back: $PREV"
+    if [ "$PREV" = mtp ]; then
+        lipc-set-prop com.lab126.volumd useUsbForNetwork 0 2>>"$LOG"
+        for i in $(seq 20); do [ -n "$(cat $MTP_G/UDC 2>/dev/null)" ] && break; usleep 200000; done
+        if [ -z "$(cat $MTP_G/UDC 2>/dev/null)" ]; then
+            log "give back: volumd didn't rebind MTP, running mtp.sh udc enable"
+            /usr/bin/mtp.sh udc enable 2>>"$LOG"
+        fi
+        log "give back: MTP udc=$(cat $MTP_G/UDC 2>/dev/null) state=$(udc_state)"
+    else
+        modprobe g_ether dev_addr=$DEV_MAC host_addr=$HOST_MAC 2>>"$LOG" || log "give back: modprobe g_ether failed"
+        wait_configured down
+        ifconfig usb0 $KINDLE_IP netmask 255.255.255.0 up 2>>"$LOG" || log "give back: ifconfig usb0 failed"
+        start_ssh
+    fi
+    rm -f $PREV_FILE
+}
+
 up() {
     UDC=$(ls /sys/class/udc | head -1)
-    log "up: udc=$UDC, unloading g_ether"
-    rmmod g_ether 2>>"$LOG"
+    take_port
+    log "up: udc=$UDC, previous owner $PREV"
     mkdir -p "$G" || return 1
     echo 0x1949 > "$G/idVendor"
     echo 0x5c20 > "$G/idProduct"
@@ -52,14 +104,17 @@ up() {
     echo "Kindle Scribe Pad" > "$G/strings/0x409/product"
     echo "scribepad0" > "$G/strings/0x409/serialnumber"
     mkdir -p "$G/configs/c.1/strings/0x409"
-    echo "pen+net" > "$G/configs/c.1/strings/0x409/configuration"
+    echo "pen" > "$G/configs/c.1/strings/0x409/configuration"
     echo 500 > "$G/configs/c.1/MaxPower"
 
-    if mkdir "$G/functions/ecm.usb0" 2>>"$LOG"; then NET=ecm.usb0
-    elif mkdir "$G/functions/rndis.usb0" 2>>"$LOG"; then NET=rndis.usb0
-    else log "no ecm/rndis function"; return 1; fi
-    echo $DEV_MAC > "$G/functions/$NET/dev_addr"
-    echo $HOST_MAC > "$G/functions/$NET/host_addr"
+    NET=
+    if [ "$PREV" = usbnet ]; then # keep Jobman's USB networking (and SSH) alongside
+        if mkdir "$G/functions/ecm.usb0" 2>>"$LOG"; then NET=ecm.usb0
+        elif mkdir "$G/functions/rndis.usb0" 2>>"$LOG"; then NET=rndis.usb0
+        else log "no ecm/rndis function"; return 1; fi
+        echo $DEV_MAC > "$G/functions/$NET/dev_addr"
+        echo $HOST_MAC > "$G/functions/$NET/host_addr"
+    fi
 
     mkdir "$G/functions/ffs.hid" || return 1
     mkdir -p $FFS
@@ -70,14 +125,18 @@ up() {
     for i in $(seq 50); do [ -e /tmp/scribe-hid-ready ] && break; usleep 100000; done
     [ -e /tmp/scribe-hid-ready ] || { log "scribe-hid not ready"; return 1; }
 
-    ln -s "$G/functions/$NET" "$G/configs/c.1/" || return 1
+    [ -n "$NET" ] && { ln -s "$G/functions/$NET" "$G/configs/c.1/" || return 1; }
     ln -s "$G/functions/ffs.hid" "$G/configs/c.1/" || return 1
     echo "$UDC" > "$G/UDC" || { log "binding $UDC failed"; return 1; }
     wait_configured up
-    IF=$(cat "$G/functions/$NET/ifname")
-    ifconfig "$IF" $KINDLE_IP netmask 255.255.255.0 up
-    log "up: bound, net=$NET ifname=$IF"
-    start_ssh
+    if [ -n "$NET" ]; then
+        IF=$(cat "$G/functions/$NET/ifname")
+        ifconfig "$IF" $KINDLE_IP netmask 255.255.255.0 up
+        log "up: bound, net=$NET ifname=$IF"
+        start_ssh
+    else
+        log "up: bound (tablet only, no USB networking)"
+    fi
 }
 
 # Jobman's dropbear binds to usb0 (-lusb0). After a gadget swap its listener still
@@ -94,17 +153,18 @@ start_ssh() {
 down() {
     log "down"
     [ -d "$G" ] && echo "" > "$G/UDC" 2>/dev/null
-    kill $(cat /tmp/scribe-hid.pid 2>/dev/null) 2>/dev/null
-    usleep 300000
+    PID=$(cat /tmp/scribe-hid.pid 2>/dev/null)
+    if [ -n "$PID" ]; then
+        kill $PID 2>/dev/null
+        for i in $(seq 10); do kill -0 $PID 2>/dev/null || break; usleep 200000; done
+        kill -0 $PID 2>/dev/null && { log "down: scribe-hid ignored SIGTERM, killing"; kill -9 $PID; usleep 300000; }
+    fi
     rm -f "$G/configs/c.1/ecm.usb0" "$G/configs/c.1/rndis.usb0" "$G/configs/c.1/ffs.hid"
     rmdir "$G/configs/c.1/strings/0x409" "$G/configs/c.1" 2>/dev/null
     umount $FFS 2>/dev/null
     rmdir "$G/functions/ffs.hid" "$G/functions/ecm.usb0" "$G/functions/rndis.usb0" 2>/dev/null
     rmdir "$G/strings/0x409" "$G" 2>/dev/null
-    modprobe g_ether dev_addr=$DEV_MAC host_addr=$HOST_MAC 2>>"$LOG" || log "down: modprobe g_ether failed"
-    wait_configured down
-    ifconfig usb0 $KINDLE_IP netmask 255.255.255.0 up 2>>"$LOG" || log "down: ifconfig usb0 failed"
-    start_ssh
+    give_back
 }
 
 start() {

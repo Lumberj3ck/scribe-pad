@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -40,7 +41,7 @@ func main() {
 	noGestures := flag.Bool("no-gestures", false, "pen only: no finger gestures, touch never grabbed")
 	panSpeed := flag.Float64("pan-speed", 1, "pan speed factor")
 	zoomSpeed := flag.Float64("zoom-speed", 1, "zoom speed factor")
-	notebookFile := flag.String("notebook-file", "/mnt/us/scribe-pad/pad-notebook",
+	notebookFile := flag.String("notebook-file", "/var/local/scribe-pad/pad-notebook",
 		"file holding the NotebookId the pad works in (missing/empty: any notebook)")
 	grabPen := flag.Bool("grab-pen", true, "in the pad notebook the Kindle ignores the pen (no ink there); false keeps the ink")
 	verbose := flag.Bool("v", false, "log pen down/up and gestures")
@@ -128,11 +129,17 @@ func main() {
 	fn.OnActive = p.setHost
 	go p.watch(500 * time.Millisecond)
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1)
 	go func() {
-		<-sig
-		keepAwake(false) // closing the fds on exit releases the grab
-		os.Exit(0)
+		for sg := range sig {
+			if sg == syscall.SIGUSR1 { // debugging: dump every goroutine to the log
+				buf := make([]byte, 1<<20)
+				log.Printf("goroutine dump:\n%s", buf[:runtime.Stack(buf, true)])
+				continue
+			}
+			keepAwake(false) // closing the fds on exit releases the grab
+			os.Exit(0)
+		}
 	}()
 
 	log.Printf("hid function ready on %s", *dir)

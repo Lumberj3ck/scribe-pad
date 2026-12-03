@@ -38,13 +38,18 @@ scribe-padd (Go, static armv7)   ── TCP ──▶     scribe-pad (Go, static
   (ECM with Jobman's MACs/IP + FunctionFS HID). Pen not grabbed (Amazon ink stays);
   touch grabbed and keep-awake only while the pad is on. The pad is on only while the
   PC has the tablet active AND the pad notebook is open (appmgrd `activeContext`,
-  polled every 0.5 s; NotebookId in `/mnt/us/scribe-pad/pad-notebook`, empty = any
+  polled every 0.5 s; NotebookId in `/var/local/scribe-pad/pad-notebook`, empty = any
   notebook). Everywhere else the Kindle works normally and sends nothing. Notes:
   - the UDC (mtu3) doesn't complete control OUT data stages for FunctionFS, so Linux's
     SET_REPORT for the wheel Resolution Multiplier fails; the descriptor pins the
     multiplier at 120 (physical min = max) so hi-res scrolling works anyway;
   - after a gadget swap the UDC may need a soft disconnect/connect to re-enumerate;
   - Jobman's dropbear binds to usb0 and dies with g_ether; the script restarts it.
+  - tablet mode runs from `/var/local/scribe-pad` (ext3): `/mnt/us` is a FUSE filesystem
+    that volumd locks around USB changes, and scribe-hid wedged there (threads stuck in
+    D state) right after a switch.
+  - the port is handed back to whatever had it: Amazon's file transfer (MTP, via volumd
+    `useUsbForNetwork` 0) or Jobman's USB networking; ECM + SSH only in the latter case.
 
 ## Device facts (Kindle Scribe 1st gen, fw 5.20.2.0.1)
 
