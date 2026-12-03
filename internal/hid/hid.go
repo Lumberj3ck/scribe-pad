@@ -202,6 +202,14 @@ func Open(dir, name string, reportDesc []byte) (*Function, error) {
 	return f, nil
 }
 
+// SetFeature sets the initial value of a feature report (id = report ID); the
+// host reads it with GET_REPORT.
+func (f *Function) SetFeature(id byte, data []byte) {
+	f.mu.Lock()
+	f.feature[0x0300|uint16(id)] = append([]byte{id}, data...)
+	f.mu.Unlock()
+}
+
 // Enabled reports whether the host has configured the function.
 func (f *Function) Enabled() bool {
 	f.mu.Lock()
@@ -333,7 +341,10 @@ func (f *Function) setup(req []byte) {
 		if len(d) > wLength {
 			d = d[:wLength]
 		}
-		syscall.Write(f.fd0, d)
+		if _, err := syscall.Write(f.fd0, d); err != nil {
+			f.logf("hid: get_report: %v", err)
+		}
+		f.logf("hid: host read feature %#x = % x", wValue, d)
 		return
 	}
 	f.logf("hid: stalling setup type=%#x req=%#x value=%#x len=%d", reqType, request, wValue, wLength)

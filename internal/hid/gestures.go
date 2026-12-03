@@ -16,6 +16,13 @@ const (
 	WheelMultiplier = 120
 )
 
+// MultipliersOn is the mouse feature report with both Resolution Multipliers
+// already at their maximum. Linux reads it before deciding whether to switch
+// them on with SET_REPORT; finding them on, it skips that request (which this
+// gadget's controller doesn't complete reliably, making Linux fall back to
+// whole notches) and uses 1/120-notch units straight away.
+var MultipliersOn = []byte{0x05}
+
 // GestureDescriptor returns two more top-level collections for the same interface:
 // a mouse (report 2: 3 buttons, X/Y, hi-res wheel and AC Pan) and a keyboard
 // (report 3: modifiers + 6 keys). hid-generic makes each its own input device.

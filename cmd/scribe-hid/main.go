@@ -92,6 +92,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	fn.SetFeature(hid.MouseReportID, hid.MultipliersOn)
 
 	// Reports go through a queue so a host that isn't polling never stalls the pen reader.
 	q := make(chan []byte, 256)
