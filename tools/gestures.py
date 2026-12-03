@@ -102,6 +102,7 @@ class Gestures:
         self.g = None                         # active two-finger gesture
         self.wait_all_up = False              # after a gesture, ignore until all fingers lift
         self.ctrl = False
+        self.session = None                   # stats from first contact until all fingers are up
 
     # ---- output
     def emit(self, events):
@@ -119,6 +120,8 @@ class Gestures:
         self.emit([(EV_KEY, KEY_LEFTCTRL, 1), (EV_KEY, KEY_Z, 1)])
         self.emit([(EV_KEY, KEY_Z, 0), (EV_KEY, KEY_LEFTCTRL, 0)])
         self.log("two-finger tap -> undo")
+        if self.session:
+            self.session["did"] = "undo"
 
     def log(self, msg):
         if self.verbose:
@@ -157,7 +160,16 @@ class Gestures:
             if self.g:
                 self.end()
             self.wait_all_up = False
+            if self.session:
+                ss, self.session = self.session, None
+                self.log(f"touch: fingers={ss['n']} size_max={ss['major']} "
+                         f"pen_nearby={'yes' if ss['pen'] else 'no'} did={ss['did'] or 'nothing'} "
+                         f"({now - ss['t0']:.2f}s)")
             return
+        ss = self.session = self.session or {"t0": now, "n": 0, "major": 0, "pen": False, "did": ""}
+        ss["n"] = max(ss["n"], n)
+        ss["major"] = max([ss["major"]] + [c.get("major", 0) for c in contacts])
+        ss["pen"] = ss["pen"] or self.pen_near or now - self.pen_left < PEN_COOLDOWN
         blocked = (self.pen_near or now - self.pen_left < PEN_COOLDOWN
                    or any(c.get("major", 0) > PALM_MAJOR for c in contacts))
         if blocked:
@@ -200,6 +212,7 @@ class Gestures:
                     return
                 g["active"] = True
                 g["t_active"] = now
+                self.session["did"] = "pan"
                 self.log("pan")
             else:
                 dx, dy = self.rotate_delta(cx - g["last_c"][0], cy - g["last_c"][1])
@@ -218,6 +231,7 @@ class Gestures:
                     return
                 g["active"] = True
                 self.set_ctrl(True)
+                self.session["did"] = "zoom"
                 self.log("zoom")
             else:
                 self.emit(self.wheel_v.events(math.log(dist / g["last_d"]) * self.zoom_speed))
@@ -233,6 +247,8 @@ class Gestures:
                 # scroll back exactly what this pan scrolled: it was a palm, not a finger
                 self.emit(self.wheel_v.events(-g["sum_v"]) + self.wheel_h.events(-g["sum_h"]))
                 self.log(f"pan rolled back (palm before pen), contact size max={g['major']}")
+                if self.session:
+                    self.session["did"] = "pan, rolled back"
             else:
                 self.log(f"pan end, contact size max={g['major']}")
         if cancel or not g:
