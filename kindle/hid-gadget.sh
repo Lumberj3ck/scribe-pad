@@ -14,7 +14,7 @@ LOG=$DIR/hid-gadget.log
 KINDLE_IP=192.168.15.244
 DEV_MAC=ee:19:00:00:00:00
 HOST_MAC=ee:49:00:00:00:00
-HID_ARGS=${HID_ARGS:--fake}
+HID_ARGS=${HID_ARGS:-}
 
 log() { echo "$(date +%T) $*" >> "$LOG"; }
 
@@ -86,7 +86,7 @@ start_ssh() {
     J=/mnt/us/jobman
     killall dropbearmulti 2>/dev/null
     usleep 300000
-    $J/bin/dropbearmulti dropbear -R -H/mnt/us -p22 -lusb0 -Ykindle 2>>"$LOG" \
+    $J/bin/dropbearmulti dropbear -R -H/mnt/us -p22 -lusb0 -Ykindle 2>/dev/null \
         && log "ssh: restarted dropbear on usb0:22" || log "ssh: dropbear failed"
 }
 
