@@ -16,11 +16,14 @@ const (
 	WheelMultiplier = 120
 )
 
-// MultipliersOn is the mouse feature report with both Resolution Multipliers
-// already at their maximum. Linux reads it before deciding whether to switch
-// them on with SET_REPORT; finding them on, it skips that request (which this
-// gadget's controller doesn't complete reliably, making Linux fall back to
-// whole notches) and uses 1/120-notch units straight away.
+// MultipliersOn is the mouse feature report with both Resolution Multipliers on.
+//
+// Linux always enables the multipliers with a SET_REPORT at connect, and if that
+// request fails it falls back to whole notches (1 unit = 120 hi-res units). This
+// gadget's controller doesn't complete control OUT data stages reliably, so the
+// descriptor makes the outcome not matter: Linux computes the multiplier as
+// value*(pmax-pmin)+pmin, and with physical min = max = 120 that is 120 whatever
+// the value is.
 var MultipliersOn = []byte{0x05}
 
 // GestureDescriptor returns two more top-level collections for the same interface:
@@ -31,10 +34,10 @@ func GestureDescriptor() []byte {
 	w := func(p ...byte) { b.Write(p) }
 	reset := func() { w(0x55, 0x00, 0x65, 0x00, 0x35, 0x00, 0x45, 0x00) } // unit exp, unit, physical: globals leak between collections
 	multiplier := func() {
-		w(0x09, 0x48)                         // Resolution Multiplier
-		w(0x15, 0x00, 0x25, 0x01)             // logical 0..1
-		w(0x35, 0x01, 0x45, WheelMultiplier)  // physical 1..120
-		w(0x75, 0x02, 0x95, 0x01, 0xB1, 0x02) // 2-bit Feature
+		w(0x09, 0x48)                                   // Resolution Multiplier
+		w(0x15, 0x00, 0x25, 0x01)                       // logical 0..1
+		w(0x35, WheelMultiplier, 0x45, WheelMultiplier) // physical 120..120: see MultipliersOn
+		w(0x75, 0x02, 0x95, 0x01, 0xB1, 0x02)           // 2-bit Feature
 		w(0x35, 0x00, 0x45, 0x00)
 	}
 	rel16 := func(count byte) { w(0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, count, 0x81, 0x06) }
