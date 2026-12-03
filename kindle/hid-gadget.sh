@@ -18,6 +18,25 @@ HID_ARGS=${HID_ARGS:--fake}
 
 log() { echo "$(date +%T) $*" >> "$LOG"; }
 
+udc_state() { cat /sys/class/udc/*/state 2>/dev/null; }
+
+# After a gadget swap the controller (mtu3) sometimes stays silent until a replug.
+# Wait for the host to configure us; if it doesn't, re-announce with a soft disconnect.
+wait_configured() {
+    for try in 1 2 3; do
+        for i in $(seq 10); do
+            [ "$(udc_state)" = configured ] && { log "$1: udc configured"; return 0; }
+            usleep 500000
+        done
+        log "$1: udc state=$(udc_state), soft reconnect #$try"
+        echo disconnect > /sys/class/udc/*/soft_connect
+        sleep 1
+        echo connect > /sys/class/udc/*/soft_connect
+    done
+    log "$1: still not configured: $(udc_state)"
+    return 1
+}
+
 up() {
     UDC=$(ls /sys/class/udc | head -1)
     log "up: udc=$UDC, unloading g_ether"
@@ -53,10 +72,22 @@ up() {
     ln -s "$G/functions/$NET" "$G/configs/c.1/" || return 1
     ln -s "$G/functions/ffs.hid" "$G/configs/c.1/" || return 1
     echo "$UDC" > "$G/UDC" || { log "binding $UDC failed"; return 1; }
-    sleep 1
+    wait_configured up
     IF=$(cat "$G/functions/$NET/ifname")
     ifconfig "$IF" $KINDLE_IP netmask 255.255.255.0 up
     log "up: bound, net=$NET ifname=$IF"
+    start_ssh
+}
+
+# Jobman's dropbear binds to usb0 (-lusb0). After a gadget swap its listener still
+# shows in netstat but is tied to the vanished interface, and every session over the
+# old link is dead anyway: replace it with a fresh one started the way Jobman does.
+start_ssh() {
+    J=/mnt/us/jobman
+    killall dropbearmulti 2>/dev/null
+    usleep 300000
+    $J/bin/dropbearmulti dropbear -R -H/mnt/us -p22 -lusb0 -Ykindle 2>>"$LOG" \
+        && log "ssh: restarted dropbear on usb0:22" || log "ssh: dropbear failed"
 }
 
 down() {
@@ -69,10 +100,10 @@ down() {
     umount $FFS 2>/dev/null
     rmdir "$G/functions/ffs.hid" "$G/functions/ecm.usb0" "$G/functions/rndis.usb0" 2>/dev/null
     rmdir "$G/strings/0x409" "$G" 2>/dev/null
-    modprobe g_ether dev_addr=$DEV_MAC host_addr=$HOST_MAC 2>>"$LOG"
-    sleep 1
-    ifconfig usb0 $KINDLE_IP netmask 255.255.255.0 up
-    log "down: g_ether restored"
+    modprobe g_ether dev_addr=$DEV_MAC host_addr=$HOST_MAC 2>>"$LOG" || log "down: modprobe g_ether failed"
+    wait_configured down
+    ifconfig usb0 $KINDLE_IP netmask 255.255.255.0 up 2>>"$LOG" || log "down: ifconfig usb0 failed"
+    start_ssh
 }
 
 deadman() {

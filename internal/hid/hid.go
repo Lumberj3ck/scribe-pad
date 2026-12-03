@@ -156,6 +156,8 @@ func functionfsStrings(name string) []byte {
 // Function is a running HID FunctionFS function.
 type Function struct {
 	ep0, ep1 *os.File
+	fd0      int // raw ep0 fd: control transfers need real 0-byte reads/writes
+	zero     [1]byte
 	report   []byte
 	mu       sync.Mutex
 	enabled  bool
@@ -190,7 +192,7 @@ func Open(dir, name string, reportDesc []byte) (*Function, error) {
 		ep0.Close()
 		return nil, err
 	}
-	f := &Function{ep0: ep0, ep1: ep1, report: reportDesc}
+	f := &Function{ep0: ep0, ep1: ep1, fd0: int(ep0.Fd()), report: reportDesc}
 	go f.serveEP0()
 	return f, nil
 }
@@ -222,7 +224,10 @@ func isErrno(err error, e syscall.Errno) bool {
 func (f *Function) serveEP0() {
 	buf := make([]byte, 12*4) // struct usb_functionfs_event is 12 bytes
 	for {
-		n, err := f.ep0.Read(buf)
+		n, err := syscall.Read(f.fd0, buf)
+		if err == syscall.EINTR || err == syscall.EAGAIN || (err == nil && n == 0) {
+			continue
+		}
 		if err != nil {
 			f.logf("hid ep0: %v", err)
 			return
@@ -252,6 +257,13 @@ func (f *Function) serveEP0() {
 	}
 }
 
+// ack completes a no-data OUT control request: a zero-length read on ep0.
+func (f *Function) ack() {
+	if _, err := syscall.Read(f.fd0, f.zero[:0]); err != nil {
+		f.logf("hid: ack: %v", err)
+	}
+}
+
 func (f *Function) setup(req []byte) {
 	reqType, request := req[0], req[1]
 	wValue := binary.LittleEndian.Uint16(req[2:])
@@ -263,18 +275,19 @@ func (f *Function) setup(req []byte) {
 		if len(d) > wLength {
 			d = d[:wLength]
 		}
-		if _, err := f.ep0.Write(d); err != nil {
+		if _, err := syscall.Write(f.fd0, d); err != nil {
 			f.logf("hid: report descriptor write: %v", err)
 		}
 		return
 	case reqType == 0x21 && (request == 0x0A || request == 0x0B) && wLength == 0: // SET_IDLE, SET_PROTOCOL
-		f.ep0.Read(nil) // zero-length status stage = ack
+		f.ack()
 		return
 	}
 	f.logf("hid: stalling setup type=%#x req=%#x value=%#x len=%d", reqType, request, wValue, wLength)
-	if in { // stall: transfer in the wrong direction
-		f.ep0.Read(nil)
+	// stall = a transfer in the wrong direction. Raw syscalls: os.File skips 0-byte I/O.
+	if in {
+		syscall.Read(f.fd0, f.zero[:0])
 	} else {
-		f.ep0.Write(nil)
+		syscall.Write(f.fd0, f.zero[:0])
 	}
 }
