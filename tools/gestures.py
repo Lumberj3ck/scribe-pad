@@ -39,8 +39,9 @@ PALM_MAJOR = 400                 # contact size above this = palm (fingertip ~70
 PEN_COOLDOWN = 0.4               # ignore touch this long after the pen leaves proximity
 TAP_MAX_TIME = 0.25
 TAP_MAX_MOVE = 30                # px
-PAN_START = 20                   # px of centroid movement before panning starts
-ZOOM_START = 0.08                # |log(distance ratio)| before zooming starts
+DECIDE_MOVE = 20                 # px of spread or midpoint drift before pan/zoom is decided
+ZOOM_BIAS = 0.7                  # zoom if spread > drift * ZOOM_BIAS
+PAN_TO_ZOOM = 0.22               # |log(distance ratio)| during a pan that switches it to zoom (~25%)
 PAN_SPEED = 1.6                  # hi-res units per Kindle px (≈ content follows the fingers)
 ZOOM_SPEED = 330                 # hi-res units per unit of log(distance ratio)
 
@@ -177,17 +178,24 @@ class Gestures:
             return
         g = self.g
         g["moved"] = max(g["moved"], math.hypot(cx - g["c0"][0], cy - g["c0"][1]))
+        spread = abs(dist - g["d0"])                     # px the fingers moved apart/together
+        drift = math.hypot(cx - g["c0"][0], cy - g["c0"][1])  # px the midpoint moved
         if g["mode"] is None:
-            if abs(math.log(dist / g["d0"])) > ZOOM_START:
-                g["mode"] = "zoom"
-                self.set_ctrl(True)
-                self.log("zoom")
-            elif g["moved"] > PAN_START:
-                g["mode"] = "pan"
-                self.log("pan")
-            else:
+            if max(spread, drift) < DECIDE_MOVE:
                 return
+            # whichever motion dominates wins; a pinch rarely keeps its midpoint still
+            g["mode"] = "zoom" if spread > drift * ZOOM_BIAS else "pan"
+            if g["mode"] == "zoom":
+                self.set_ctrl(True)
+            g["pan_d0"] = dist
+            self.log(g["mode"])
             g["last_c"], g["last_d"] = (cx, cy), dist   # start from here, no jump
+            return
+        if g["mode"] == "pan" and abs(math.log(dist / g["pan_d0"])) > PAN_TO_ZOOM:
+            g["mode"] = "zoom"                           # clearly pinching after all
+            self.set_ctrl(True)
+            self.log("pan -> zoom")
+            g["last_c"], g["last_d"] = (cx, cy), dist
             return
         if g["mode"] == "pan":
             dx, dy = self.rotate_delta(cx - g["last_c"][0], cy - g["last_c"][1])
