@@ -161,7 +161,12 @@ type Function struct {
 	report   []byte
 	mu       sync.Mutex
 	enabled  bool
+	suspend  bool
+	feature  map[uint16][]byte // feature reports the host set, by wValue
 	Log      func(string)
+	// OnActive is called (from its own goroutine) when the host starts or stops
+	// using the function: configured and not suspended.
+	OnActive func(active bool)
 }
 
 func (f *Function) logf(format string, a ...any) {
@@ -192,7 +197,7 @@ func Open(dir, name string, reportDesc []byte) (*Function, error) {
 		ep0.Close()
 		return nil, err
 	}
-	f := &Function{ep0: ep0, ep1: ep1, fd0: int(ep0.Fd()), report: reportDesc}
+	f := &Function{ep0: ep0, ep1: ep1, fd0: int(ep0.Fd()), report: reportDesc, feature: map[uint16][]byte{}}
 	go f.serveEP0()
 	return f, nil
 }
@@ -202,6 +207,23 @@ func (f *Function) Enabled() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.enabled
+}
+
+// setState updates enabled/suspended and reports changes of "active".
+func (f *Function) setState(enabled, suspend *bool) {
+	f.mu.Lock()
+	was := f.enabled && !f.suspend
+	if enabled != nil {
+		f.enabled = *enabled
+	}
+	if suspend != nil {
+		f.suspend = *suspend
+	}
+	now := f.enabled && !f.suspend
+	f.mu.Unlock()
+	if now != was && f.OnActive != nil {
+		go f.OnActive(now)
+	}
 }
 
 // Send writes one input report (blocks until the host polls; drops if disabled).
@@ -240,16 +262,21 @@ func (f *Function) serveEP0() {
 			case evUnbind:
 				f.logf("hid: unbind")
 			case evEnable:
-				f.mu.Lock()
-				f.enabled = true
-				f.mu.Unlock()
+				t, no := true, false
+				f.setState(&t, &no)
 				f.logf("hid: enabled by host")
 			case evDisable:
-				f.mu.Lock()
-				f.enabled = false
-				f.mu.Unlock()
+				no := false
+				f.setState(&no, nil)
 				f.logf("hid: disabled")
-			case evSuspend, evResume:
+			case evSuspend:
+				t := true
+				f.setState(nil, &t)
+				f.logf("hid: suspended")
+			case evResume:
+				no := false
+				f.setState(nil, &no)
+				f.logf("hid: resumed")
 			case evSetup:
 				f.setup(ev[:8])
 			}
@@ -281,6 +308,32 @@ func (f *Function) setup(req []byte) {
 		return
 	case reqType == 0x21 && (request == 0x0A || request == 0x0B) && wLength == 0: // SET_IDLE, SET_PROTOCOL
 		f.ack()
+		return
+	case reqType == 0x21 && request == 0x09 && wLength > 0: // SET_REPORT: read the data stage
+		d := make([]byte, wLength)
+		n, err := syscall.Read(f.fd0, d)
+		if err != nil {
+			f.logf("hid: set_report: %v", err)
+			return
+		}
+		if wValue>>8 == 3 { // feature
+			f.mu.Lock()
+			f.feature[wValue] = d[:n]
+			f.mu.Unlock()
+			f.logf("hid: host set feature %#x = % x", wValue, d[:n])
+		}
+		return
+	case reqType == 0xA1 && request == 0x01 && wValue>>8 == 3: // GET_REPORT(feature)
+		f.mu.Lock()
+		d, ok := f.feature[wValue]
+		f.mu.Unlock()
+		if !ok {
+			d = []byte{byte(wValue), 0}
+		}
+		if len(d) > wLength {
+			d = d[:wLength]
+		}
+		syscall.Write(f.fd0, d)
 		return
 	}
 	f.logf("hid: stalling setup type=%#x req=%#x value=%#x len=%d", reqType, request, wValue, wLength)

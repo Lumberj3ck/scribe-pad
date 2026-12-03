@@ -1,7 +1,8 @@
-// scribe-hid: serve the Kindle Scribe pen as a USB HID pen tablet through
-// FunctionFS, so the PC needs no bridge. Started by kindle/hid-gadget.sh before
-// the gadget is bound. The pen is read without grabbing it, so Amazon's notebook
-// keeps drawing ink as before.
+// scribe-hid: serve the Kindle Scribe as a USB HID pen tablet (plus a mouse and
+// keyboard for finger gestures) through FunctionFS, so the PC needs no bridge.
+// Started by kindle/hid-gadget.sh before the gadget is bound. The pen is read
+// without grabbing it, so Amazon's notebook keeps drawing ink as before; the
+// touchscreen is grabbed, and the Kindle kept awake, only while a PC is using us.
 //
 // The screen shape is applied here (crop by default), because the host maps an
 // absolute tablet onto the whole screen: -aspect must match the PC's screen.
@@ -13,10 +14,15 @@ import (
 	"log"
 	"math"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
+	"scribe-pad/internal/gestures"
 	"scribe-pad/internal/hid"
 	"scribe-pad/internal/mapping"
 	"scribe-pad/internal/uinput"
@@ -31,7 +37,11 @@ func main() {
 	fake := flag.Bool("fake", false, "hover the cursor in circles instead of reading the pen")
 	fakeFor := flag.Duration("fake-for", 8*time.Second, "how long -fake hovers before leaving range")
 	ready := flag.String("ready", "", "file to create once descriptors are written")
-	verbose := flag.Bool("v", false, "log pen down/up")
+	touchName := flag.String("touch", "pt_mt", "input device name of the touchscreen")
+	noGestures := flag.Bool("no-gestures", false, "pen only: no finger gestures, touch never grabbed")
+	panSpeed := flag.Float64("pan-speed", 1, "pan speed factor")
+	zoomSpeed := flag.Float64("zoom-speed", 1, "zoom speed factor")
+	verbose := flag.Bool("v", false, "log pen down/up and gestures")
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
@@ -62,13 +72,25 @@ func main() {
 		log.Printf("pen %s, tablet %dx%d (%.0fx%.0f mm)", path, geo.XMax, geo.YMax, geo.WidthMM, geo.HeightMM)
 	}
 
-	fn, err := hid.Open(*dir, "Kindle Scribe Pen", hid.ReportDescriptor(geo))
+	var touch *os.File
+	if !*fake && !*noGestures {
+		path, err := findDevice(*touchName)
+		if err != nil {
+			log.Fatalf("touch %q: %v", *touchName, err)
+		}
+		if touch, err = os.Open(path); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("touch %s", path)
+	}
+
+	desc := hid.ReportDescriptor(geo)
+	if touch != nil {
+		desc = append(desc, hid.GestureDescriptor()...)
+	}
+	fn, err := hid.Open(*dir, "Kindle Scribe Pen", desc)
 	if err != nil {
 		log.Fatal(err)
-	}
-	log.Printf("hid function ready on %s", *dir)
-	if *ready != "" {
-		os.WriteFile(*ready, nil, 0o644)
 	}
 
 	// Reports go through a queue so a host that isn't polling never stalls the pen reader.
@@ -87,72 +109,148 @@ func main() {
 		}
 	}
 
+	var mu sync.Mutex // guards g
+	var g *gestures.Gestures
+	if touch != nil {
+		g = gestures.New(&hid.GestureOutput{Push: push}, m.Delta,
+			gestures.PanSpeed**panSpeed, gestures.ZoomSpeed**zoomSpeed)
+		if *verbose {
+			g.Log = func(s string) { log.Print(s) }
+		}
+	}
+	fn.OnActive = func(active bool) {
+		log.Printf("host active: %v", active)
+		if g != nil {
+			mu.Lock()
+			g.Close() // never leave Ctrl held across a disconnect
+			mu.Unlock()
+			if err := grab(touch, active); err != nil {
+				log.Printf("touch grab %v: %v", active, err)
+			}
+		}
+		keepAwake(active)
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		keepAwake(false) // closing the fds on exit releases the grab
+		os.Exit(0)
+	}()
+
+	log.Printf("hid function ready on %s", *dir)
+	if *ready != "" {
+		os.WriteFile(*ready, nil, 0o644)
+	}
+
 	if *fake {
 		fakeHover(fn, push, *fakeFor)
 	}
-	readPen(pen, m, push, *verbose)
+	if touch != nil {
+		go readEvents(touch, "touch", func(typ, code uint16, val int32) {
+			mu.Lock()
+			g.TouchEvent(typ, code, val)
+			mu.Unlock()
+		})
+	}
+	readPen(pen, m, push, *verbose, func(typ, code uint16, val int32) {
+		if g != nil {
+			mu.Lock()
+			g.PenEvent(typ, code, val)
+			mu.Unlock()
+		}
+	})
 }
 
-func readPen(pen *os.File, m *mapping.Mapper, push func([]byte), verbose bool) {
-	var s hid.PenState
-	var rawX, rawY, tiltX, tiltY int32
-	buf := make([]byte, 16*64) // struct input_event is 16 bytes on the Kindle (32-bit)
+// readEvents decodes 16-byte (32-bit userspace) input_events from f.
+func readEvents(f *os.File, what string, handle func(typ, code uint16, val int32)) {
+	buf := make([]byte, 16*64)
 	for {
-		n, err := pen.Read(buf)
+		n, err := f.Read(buf)
 		if err != nil {
-			log.Fatalf("pen: %v", err)
+			log.Fatalf("%s: %v", what, err)
 		}
 		for off := 0; off+16 <= n; off += 16 {
-			typ := binary.LittleEndian.Uint16(buf[off+8:])
-			code := binary.LittleEndian.Uint16(buf[off+10:])
-			val := int32(binary.LittleEndian.Uint32(buf[off+12:]))
-			switch typ {
-			case uinput.EvKey:
-				on := val != 0
-				switch code {
-				case uinput.BtnToolPen:
-					s.InRange = on
-				case uinput.BtnToolRub:
-					s.InRange, s.Eraser = on, on
-				case uinput.BtnTouch:
-					s.Tip = on
-					if verbose {
-						log.Printf("tip %v", on)
-					}
-				case uinput.BtnStylus:
-					s.Barrel = on
-				}
-			case uinput.EvAbs:
-				switch code {
-				case uinput.AbsX:
-					rawX = val
-				case uinput.AbsY:
-					rawY = val
-				case uinput.AbsPressure:
-					s.Pressure = val
-				case uinput.AbsTiltX:
-					tiltX = val
-				case uinput.AbsTiltY:
-					tiltY = val
-				}
-			case uinput.EvSyn:
-				if code != uinput.SynReport {
-					continue
-				}
-				out := s
-				out.X, out.Y = m.Map(rawX, rawY)
-				out.TiltX, out.TiltY = m.Tilt(tiltX, tiltY)
-				if !out.Tip {
-					out.Pressure = 0
-				}
-				if !out.InRange {
-					out = hid.PenState{X: out.X, Y: out.Y}
-					s.Eraser = false
-				}
-				push(hid.PenReport(out))
-			}
+			handle(binary.LittleEndian.Uint16(buf[off+8:]), binary.LittleEndian.Uint16(buf[off+10:]),
+				int32(binary.LittleEndian.Uint32(buf[off+12:])))
 		}
 	}
+}
+
+const eviocgrab = 0x40044590 // _IOW('E', 0x90, int)
+
+func grab(f *os.File, on bool) error {
+	v := uintptr(0)
+	if on {
+		v = 1
+	}
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), eviocgrab, v); e != 0 {
+		return e
+	}
+	return nil
+}
+
+func keepAwake(on bool) {
+	v := "0"
+	if on {
+		v = "1"
+	}
+	if err := exec.Command("lipc-set-prop", "com.lab126.powerd", "preventScreenSaver", v).Run(); err != nil {
+		log.Printf("keep awake %v: %v", on, err)
+	}
+}
+
+func readPen(pen *os.File, m *mapping.Mapper, push func([]byte), verbose bool, also func(typ, code uint16, val int32)) {
+	var s hid.PenState
+	var rawX, rawY, tiltX, tiltY int32
+	readEvents(pen, "pen", func(typ, code uint16, val int32) {
+		also(typ, code, val)
+		switch typ {
+		case uinput.EvKey:
+			on := val != 0
+			switch code {
+			case uinput.BtnToolPen:
+				s.InRange = on
+			case uinput.BtnToolRub:
+				s.InRange, s.Eraser = on, on
+			case uinput.BtnTouch:
+				s.Tip = on
+				if verbose {
+					log.Printf("tip %v", on)
+				}
+			case uinput.BtnStylus:
+				s.Barrel = on
+			}
+		case uinput.EvAbs:
+			switch code {
+			case uinput.AbsX:
+				rawX = val
+			case uinput.AbsY:
+				rawY = val
+			case uinput.AbsPressure:
+				s.Pressure = val
+			case uinput.AbsTiltX:
+				tiltX = val
+			case uinput.AbsTiltY:
+				tiltY = val
+			}
+		case uinput.EvSyn:
+			if code != uinput.SynReport {
+				return
+			}
+			out := s
+			out.X, out.Y = m.Map(rawX, rawY)
+			out.TiltX, out.TiltY = m.Tilt(tiltX, tiltY)
+			if !out.Tip {
+				out.Pressure = 0
+			}
+			if !out.InRange {
+				out = hid.PenState{X: out.X, Y: out.Y}
+				s.Eraser = false
+			}
+			push(hid.PenReport(out))
+		}
+	})
 }
 
 func fakeHover(fn *hid.Function, push func([]byte), d time.Duration) {
