@@ -20,10 +20,14 @@ const notebookApp = "app://com.lab126.notebookappmanager"
 // pad decides when the Kindle acts as the PC's tablet: only while a PC has the
 // HID function active AND the pad notebook is in front. Everywhere else the
 // Kindle works normally: nothing is sent to the PC and nothing is grabbed.
+// While on, touch is grabbed (gestures) and, with grabPen, the pen too: the
+// Kindle then ignores all input in the pad notebook; unplugging releases it.
 type pad struct {
 	mu       sync.Mutex // guards g and the transitions
 	g        *gestures.Gestures
 	touch    *os.File // nil: no gestures
+	pen      *os.File // grabbed while on when grabPen
+	grabPen  bool
 	send     func([]byte)
 	notebook string // NotebookId of the pad notebook; "" = any notebook
 
@@ -83,22 +87,42 @@ func (p *pad) updateLocked() {
 			log.Printf("touch grab %v: %v", want, err)
 		}
 	}
+	if p.grabPen && p.pen != nil {
+		if err := grab(p.pen, want); err != nil {
+			log.Printf("pen grab %v: %v", want, err)
+		}
+	}
 	keepAwake(want)
-	log.Printf("pad %s", map[bool]string{true: "ON (pen + gestures to PC, touch grabbed)", false: "off (Kindle works normally)"}[want])
+	if want {
+		log.Printf("pad ON (pen + gestures to PC; grabbed: touch, pen=%v)", p.grabPen)
+	} else {
+		log.Printf("pad off (Kindle works normally)")
+	}
 }
 
 // watch polls which app is in front while a PC is connected.
 func (p *pad) watch(every time.Duration) {
+	var last, lastErr string
 	for {
 		time.Sleep(every)
 		if !p.host.Load() {
 			continue
 		}
-		out, err := exec.Command("lipc-get-prop", "com.lab126.appmgrd", "activeContext").Output()
+		out, err := exec.Command("/usr/bin/lipc-get-prop", "com.lab126.appmgrd", "activeContext").Output()
 		if err != nil {
+			if e := err.Error(); e != lastErr {
+				log.Printf("watch: lipc-get-prop: %v", err)
+				lastErr = e
+			}
 			continue
 		}
-		p.setInPad(isPadNotebook(strings.TrimSpace(string(out)), p.notebook))
+		lastErr = ""
+		ctx := strings.TrimSpace(string(out))
+		if ctx != last {
+			log.Printf("watch: front: %.120s", ctx)
+			last = ctx
+		}
+		p.setInPad(isPadNotebook(ctx, p.notebook))
 	}
 }
 

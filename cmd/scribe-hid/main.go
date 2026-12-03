@@ -42,6 +42,7 @@ func main() {
 	zoomSpeed := flag.Float64("zoom-speed", 1, "zoom speed factor")
 	notebookFile := flag.String("notebook-file", "/mnt/us/scribe-pad/pad-notebook",
 		"file holding the NotebookId the pad works in (missing/empty: any notebook)")
+	grabPen := flag.Bool("grab-pen", true, "in the pad notebook the Kindle ignores the pen (no ink there); false keeps the ink")
 	verbose := flag.Bool("v", false, "log pen down/up and gestures")
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
@@ -111,7 +112,7 @@ func main() {
 		}
 	}
 
-	p := &pad{touch: touch, send: send, notebook: readNotebook(*notebookFile)}
+	p := &pad{touch: touch, pen: pen, grabPen: *grabPen, send: send, notebook: readNotebook(*notebookFile)}
 	if p.notebook == "" {
 		log.Printf("pad works in any notebook (%s missing or empty)", *notebookFile)
 	} else {
@@ -196,7 +197,7 @@ func keepAwake(on bool) {
 	if on {
 		v = "1"
 	}
-	if err := exec.Command("lipc-set-prop", "com.lab126.powerd", "preventScreenSaver", v).Run(); err != nil {
+	if err := exec.Command("/usr/bin/lipc-set-prop", "com.lab126.powerd", "preventScreenSaver", v).Run(); err != nil {
 		log.Printf("keep awake %v: %v", on, err)
 	}
 }
